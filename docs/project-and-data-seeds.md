@@ -123,11 +123,14 @@ tables:
 | tenant columns | `tenant: organizations/trenova-logistics` on a row, block or file fills every tenant column from that row's own seed data (its `business_unit_id` too), so a composite foreign key is never written by hand; a tenant column written explicitly is refused |
 | parent and children | a nested block with `via: <child table>.<column>` writes child rows with the parent's ID and tenant |
 | the same rows in many tenants | `forEach:` repeats a block per tenant ref; a row's key becomes `<key>@<tenant key>`, and `!ref roles/administrator@trenova-logistics` names one |
+| a per-tenant seed's row | a `perTenant: true` seed writes its rows for every tenant, each ID derived from `<table>/<key>@<tenant column values joined with />`; a row of one tenant (`tenant:`, `forEach:`, a parent's) names its own tenant's row with `!ref roles/administrator`, and runs after the per-tenant seed |
 | another database's rows | `!ref identity:organizations/trenova-logistics`: the same derived ID TMS's fixtures store, checked against identity's seed files; `up -all` orders databases by these refs |
 | a row no seed declares | `!lookup us_states abbreviation=CA`, batched into one query per table and column per run |
 
 `seed check` refuses a ref to an undeclared key, a duplicate key, a reference seed naming a
-fixture's row, and a ref whose table does not match the column's foreign key target.
+fixture's row, a ref whose table does not match the column's foreign key target, and a ref to a
+per-tenant seed's row from a row of no tenant, from a tenant root that is not one tenant (a business
+unit), or from the seed that creates that tenant.
 
 ### Values
 
@@ -197,7 +200,21 @@ longer lists. Ownership is the seed's set of derived IDs, recorded in `keel_seed
 ## Tenants created at run time
 
 The service embeds `seeds/` and calls `seed.ApplyTenant(ctx, db, files, tenant)` in the transaction
-that creates the organization: the same files, the same statements, for one tenant.
+that creates the organization: the same files, the same statements, for one tenant. The per-tenant
+rows' IDs come from the tenant's column values, so they match what `up` would write and what a
+fixture's ref names, whatever key the service gives the tenant.
+
+## Tenants created by seeds
+
+A seed that writes a tenant root table (`tenants.roots`) creates tenants. When it inserts a root
+row, `up` lists the tenants again and gives the new ones every per-tenant seed already applied, in
+the same batches as any tenant, before the next seed starts; `plan` shows those per-tenant seeds as
+`tenants added`. On a fresh development database one `up` applies a per-tenant reference seed
+(`administrator_role.yaml`: each organization's Administrator role), the fixture that creates the
+organizations, and the fixture that assigns the development user to each organization's
+`!ref roles/administrator`. With `-tenants=defer` the creating seed runs and marks the per-tenant
+seeds (`keel_meta`), and they and the seeds after them wait for `seed apply -tenants-only` or the
+next `up`.
 
 ## Tests
 

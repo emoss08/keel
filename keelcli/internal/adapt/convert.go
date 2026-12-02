@@ -170,6 +170,8 @@ func reasonKind(r seed.Reason) seedport.ReasonKind {
 		return seedport.OnceApplied
 	case seed.Deferred:
 		return seedport.Deferred
+	case seed.TenantsAdded:
+		return seedport.TenantsAdded
 	default:
 		return seedport.New
 	}

@@ -61,10 +61,18 @@ func MigrationsApp(p *Project, db *Database) (keelcli.App, error) {
 		Extensions:  db.Extensions,
 		Environment: env,
 	}
-	if db.Tenants.List != "" {
-		a.Tenants = tenantLister(db.Tenants.List, len(db.Tenants.Columns))
-	}
+	a.Tenants = db.ListTenants()
 	return a, nil
+}
+
+// ListTenants returns the lister of seed.Options.Tenants for the database: tenants.list, run
+// whenever a seed needs the tenants. It is nil when the database declares no tenants.list, so a
+// Go caller applying the project's seeds (a test) lists tenants exactly as keel up does.
+func (db *Database) ListTenants() func(ctx context.Context, kdb *keel.DB) iter.Seq2[seed.Tenant, error] {
+	if db.Tenants.List == "" {
+		return nil
+	}
+	return tenantLister(db.Tenants.List, len(db.Tenants.Columns))
 }
 
 // fixturesFor reports whether a database marked env applies fixtures.

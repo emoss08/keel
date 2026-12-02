@@ -322,8 +322,6 @@ tables:
 				"seedfile: seeds/a.yaml:4:5: a perTenant seed writes every tenant's rows; its blocks cannot name tenants",
 				"seedfile: seeds/a.yaml:7:45: a perTenant seed writes every tenant's rows; its rows cannot name a tenant",
 				"seedfile: seeds/b.yaml:10:10: key users/x is already declared at seeds/b.yaml:9:10",
-				"seedfile: seeds/b.yaml:5:19: !ref roles/admin: roles/admin is written for each tenant by a " +
-					"perTenant seed; only perTenant seeds name it",
 			}},
 		{name: "file rows", fixtures: files("a.yaml", `
 tables:

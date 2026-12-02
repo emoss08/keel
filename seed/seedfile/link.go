@@ -15,8 +15,8 @@ const maxRefChain = 32
 // link resolves every ref and pick now that every file is parsed, and records the order they
 // imply.
 func (l *loader) link() {
-	for _, p := range l.refs {
-		l.target(p)
+	for i := 0; i < len(l.refs); i++ {
+		l.target(l.refs[i])
 	}
 	for _, p := range l.refs {
 		if p.e.to != nil {
@@ -78,10 +78,14 @@ func (l *loader) target(p *pendingRef) {
 		l.ps.add(p.e.at, "%s: a %s seed cannot name a fixture's row (%s, declared at %s)", p.what,
 			from.block.file.kind, to.label, to.at)
 		return
-	case tb.file.perTenant && (peer || !from.block.file.perTenant):
+	case tb.file.perTenant && (peer || p.tenant):
 		l.ps.add(p.e.at, "%s: %s is written for each tenant by a perTenant seed; only perTenant seeds "+
 			"name it", p.what, to.label)
 		return
+	case tb.file.perTenant && !from.block.file.perTenant:
+		if !l.scope(p, to) {
+			return
+		}
 	}
 	col := cmp.Or(p.toCol, p.e.col, refColumn(from.block.info, p.fromCol, tb.table, tb.info), "id")
 	p.e.to, p.e.col = to, col
@@ -96,7 +100,9 @@ func (l *loader) target(p *pendingRef) {
 	}
 }
 
-// finish links e to the value its row and column hold, following refs that name refs.
+// finish links e to the value its row and column hold, following refs that name refs. A ref
+// scoped to a tenant links to that value evaluated in the tenant; a chain that reaches another
+// scoped ref links to it, which keeps its own tenant.
 func (l *loader) finish(e *refExpr, at pos) {
 	cur := e
 	for range maxRefChain {
@@ -107,12 +113,18 @@ func (l *loader) finish(e *refExpr, at pos) {
 			return
 		}
 		next, ok := c.e.(*refExpr)
-		if !ok {
+		switch {
+		case !ok && e.scope != nil:
+			e.link = &scopedExpr{at: e.at, e: c.e, values: e.scope}
+			return
+		case !ok:
 			e.link = c.e
 			return
-		}
-		if next.to == nil {
+		case next.to == nil:
 			e.to = nil
+			return
+		case next.scope != nil:
+			e.link = next
 			return
 		}
 		cur = next

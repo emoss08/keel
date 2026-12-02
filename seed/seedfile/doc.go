@@ -12,7 +12,11 @@
 // file:line:col, all at once. CheckCatalog checks the set against a live catalog without writing.
 //
 // A keyed row's ID is keel.DerivedID(prefix, "table/key"), so the same file gives the same IDs on
-// every machine. Writes are set based: one MERGE per block and 5,000 rows, fed by
+// every machine; a perTenant seed's row has one per tenant, derived from "table/key@" and the
+// tenant's tenant column values joined with "/", which a row of one tenant (tenant:, forEach:)
+// names with a plain !ref. A seed that writes a tenant root table declares
+// seed.Seed.CreatesTenants, so the tenants it inserts get the perTenant seeds before the next
+// seed starts. Writes are set based: one MERGE per block and 5,000 rows, fed by
 // jsonb_to_recordset, that updates only the rows whose values differ (IS DISTINCT FROM), bumps
 // the manifest's version and updated_at columns on them, and reports every inserted, updated
 // and deleted row to the seed run. A block's sync mode decides what an existing row means:

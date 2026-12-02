@@ -180,6 +180,10 @@ type applier struct {
 	values   *values
 	env      Env
 	runID    string
+	watch    *tenantWatch
+	// perTenant names every PerTenant seed of the run's registry; jobs are the seeds it executes.
+	perTenant []string
+	jobs      []*job
 	// ready reports that the bookkeeping tables exist; a Rollback run does not create them.
 	ready bool
 }
@@ -194,6 +198,7 @@ func newApplier(db *keel.DB, opts Options) *applier {
 		limit:    cmp.Or(opts.ChangeLimit, defaultChangeLimit),
 		slots:    semaphore.NewWeighted(int64(parallel)),
 		values:   &values{m: map[string]any{}},
+		watch:    newTenantWatch(nil),
 	}
 }
 
@@ -297,6 +302,7 @@ func (a *applier) begin(ctx context.Context, gr *graph, l *sessionLock) (Plan, e
 
 func (a *applier) plan(gr *graph, st *state) (Plan, error) {
 	a.env = st.env
+	a.watch = newTenantWatch(st.newTenants)
 	if a.opts.Environment != "" {
 		a.env = a.opts.Environment
 	}
@@ -364,12 +370,12 @@ func (a *applier) tx(ctx context.Context, fn func(ctx context.Context) error) er
 	return keel.Write(ctx, a.db, fn)
 }
 
-// transact runs a seed's Run in one seed transaction bounded by its Timeout, with record writing
-// the bookkeeping in the same transaction. A Rollback run rolls the transaction back instead of
-// recording; on a database never seeded it first creates the bookkeeping tables in the
-// transaction, so a seed that reads them (a data seed's owned rows) runs as it would for real, and
-// they roll back with the rest. The caller holds a slot.
-func (a *applier) transact(ctx context.Context, r *Run, record func(ctx context.Context) error) error {
+// transact runs body (a seed's Run) in one seed transaction bounded by the seed's Timeout, with
+// record writing the bookkeeping in the same transaction. A Rollback run rolls the transaction
+// back instead of recording; on a database never seeded it first creates the bookkeeping tables
+// in the transaction, so a seed that reads them (a data seed's owned rows) runs as it would for
+// real, and they roll back with the rest. The caller holds a slot.
+func (a *applier) transact(ctx context.Context, r *Run, body, record func(ctx context.Context) error) error {
 	err := bounded(ctx, r.Seed.Timeout, func(ctx context.Context) error {
 		return a.tx(ctx, func(ctx context.Context) error {
 			if a.opts.Rollback && !a.ready {
@@ -377,7 +383,7 @@ func (a *applier) transact(ctx context.Context, r *Run, record func(ctx context.
 					return err
 				}
 			}
-			if err := call(ctx, r); err != nil {
+			if err := body(ctx); err != nil {
 				return err
 			}
 			if a.opts.Rollback {
@@ -426,6 +432,11 @@ func (a *applier) recordFailure(ctx context.Context, rec runRecord) error {
 func (a *applier) runRec(p *prepared, start time.Time, tenants int, t tally, err error) runRecord {
 	return runRecord{runID: a.runID, p: p, env: a.env, opts: &a.opts, tenants: tenants, start: start, t: t,
 		err: err}
+}
+
+// runner returns the body of r's transaction: the seed's Run function.
+func runner(r *Run) func(ctx context.Context) error {
+	return func(ctx context.Context) error { return call(ctx, r) }
 }
 
 // call runs the seed's Run function, turning a panic into an error so the transaction rolls back.

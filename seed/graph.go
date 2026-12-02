@@ -95,6 +95,10 @@ func checkSeed(s *Seed, member map[*Seed]bool) []error {
 	case s.RunTenants != nil && !s.PerTenant:
 		errs = append(errs, fmt.Errorf("seed: %s sets RunTenants but is not PerTenant", label(s)))
 	}
+	if s.PerTenant && s.CreatesTenants {
+		errs = append(errs, fmt.Errorf("seed: %s is PerTenant and CreatesTenants; a seed that runs for "+
+			"every tenant cannot create tenants", label(s)))
+	}
 	if s.Timeout < 0 {
 		errs = append(errs, fmt.Errorf("seed: %s has a negative Timeout", label(s)))
 	}

@@ -49,7 +49,15 @@ func (a *applier) execute(ctx context.Context, gr *graph, plan Plan, results []R
 			}
 		}
 	}
-	return a.schedule(ctx, jobs)
+	for _, p := range gr.seeds {
+		if p.seed.PerTenant {
+			a.perTenant = append(a.perTenant, p.seed.Name)
+		}
+	}
+	a.jobs = jobs
+	err := a.schedule(ctx, jobs)
+	a.watch.merge(a.limit)
+	return err
 }
 
 // schedule starts each job once the jobs it runs after have finished, up to Parallel at once and
@@ -112,21 +120,31 @@ func (a *applier) runSeed(ctx context.Context, j *job) {
 		a.finish(j, start, tally{}, 0, 0, err)
 		return
 	}
-	defer a.release()
 	a.emit(j.event(SeedStart))
 	r := a.newRun(j.prep, Tenant{}, nil)
 	sys := a.system(ctx)
-	err := a.transact(sys, r, func(ctx context.Context) error {
+	var token string
+	err := a.transact(sys, r, a.creating(r), func(ctx context.Context) error {
+		if r.created.Load() {
+			token = a.watch.next(a.runID)
+			if err := markNewTenants(ctx, a.db, a.perTenant, token); err != nil {
+				return err
+			}
+		}
 		if err := writeSeed(ctx, a.db, j.prep, time.Since(start), r.Rows()); err != nil {
 			return err
 		}
 		return writeRun(ctx, a.db, a.runRec(j.prep, start, 0, tallyOf(r), nil))
 	})
+	a.release()
 	var t tally
 	if err == nil {
 		t = tallyOf(r)
 	} else {
 		err = a.recordFailure(ctx, a.runRec(j.prep, start, 0, tally{}, err))
+	}
+	if err == nil && token != "" {
+		err = a.catchUp(ctx, a.watch.created(token))
 	}
 	a.finish(j, start, t, 0, 0, err)
 }
@@ -152,7 +170,8 @@ func (a *applier) finish(j *job, start time.Time, t tally, tenants, applied int,
 // every tenant succeeded.
 func (a *applier) runPerTenant(ctx context.Context, j *job, start time.Time) {
 	sys := a.system(ctx)
-	pending, err := a.pendingTenants(ctx, sys, j)
+	mark := a.watch.mark(j.prep.seed.Name)
+	pending, err := a.pendingTenants(ctx, sys, j.prep, j.item.Reason == Forced)
 	if err != nil {
 		a.emit(j.event(SeedStart))
 		a.finish(j, start, tally{}, 0, 0, a.recordFailure(ctx, a.runRec(j.prep, start, 0, tally{}, err)))
@@ -169,11 +188,18 @@ func (a *applier) runPerTenant(ctx context.Context, j *job, start time.Time) {
 	case err != nil && !tr.recorded.Load():
 		err = a.recordFailure(ctx, a.runRec(j.prep, start, applied, t, err))
 	case err == nil && !a.opts.Rollback:
+		added := j.item.Reason == TenantsAdded
 		history := j.prep.seed.RunTenants == nil || len(pending) == 0
-		err = a.recordSeed(sys, j.prep, start, t, applied, history)
+		if added {
+			history = j.prep.seed.RunTenants == nil && applied > 0
+		}
+		err = a.recordPass(sys, j.prep, start, t, applied, history, mark, !added)
 		if err != nil {
 			err = a.recordFailure(ctx, a.runRec(j.prep, start, applied, t, err))
 		}
+	}
+	if err == nil && !a.opts.Rollback && a.watch.settle(j, mark) {
+		err = a.catchUp(ctx, []*job{j})
 	}
 	a.finish(j, start, t, len(pending), applied, err)
 }
@@ -192,17 +218,28 @@ func (a *applier) units(s *Seed, pending []Tenant) [][]Tenant {
 	return units
 }
 
-// recordSeed writes a PerTenant seed's bookkeeping row, and its keel_seed_runs row when history is
-// set (batches record their own), in a transaction of its own.
-func (a *applier) recordSeed(ctx context.Context, p *prepared, start time.Time, t tally, tenants int,
-	history bool,
+// recordPass finishes one pass of a PerTenant seed over its pending tenants, in a transaction of
+// its own: it writes the seed's bookkeeping row when seedRow is set, clears the seed's new tenants
+// mark when it still holds mark (the tenants the pass listed include those it marks), and writes
+// the seed's keel_seed_runs row when history is set (batches record their own). A pass with
+// nothing to write starts no transaction.
+func (a *applier) recordPass(ctx context.Context, p *prepared, start time.Time, t tally, tenants int,
+	history bool, mark string, seedRow bool,
 ) error {
+	if !seedRow && !history && mark == "" {
+		return nil
+	}
 	if err := a.acquire(ctx); err != nil {
 		return err
 	}
 	defer a.release()
 	return a.tx(ctx, func(ctx context.Context) error {
-		if err := writeSeed(ctx, a.db, p, time.Since(start), t.rows); err != nil {
+		if seedRow {
+			if err := writeSeed(ctx, a.db, p, time.Since(start), t.rows); err != nil {
+				return err
+			}
+		}
+		if err := clearNewTenants(ctx, a.db, p.seed.Name, mark); err != nil {
 			return err
 		}
 		if !history {
@@ -212,33 +249,51 @@ func (a *applier) recordSeed(ctx context.Context, p *prepared, start time.Time, 
 	})
 }
 
-// pendingTenants lists the tenants a PerTenant seed runs for: every tenant for a forced run,
-// otherwise those not yet applied with the seed's fingerprint.
-func (a *applier) pendingTenants(ctx, sys context.Context, j *job) ([]Tenant, error) {
+// pendingTenants lists the tenants a PerTenant seed runs for: every tenant when all is set (a
+// forced run), otherwise those not yet applied with the seed's fingerprint.
+func (a *applier) pendingTenants(ctx, sys context.Context, p *prepared, all bool) ([]Tenant, error) {
 	done := map[string]bool{}
-	if j.item.Reason != Forced && a.ready {
+	if !all && a.ready {
 		var err error
-		if done, err = doneTenants(ctx, keel.Pool(a.db), j.prep); err != nil {
+		if done, err = doneTenants(ctx, keel.Pool(a.db), p); err != nil {
 			return nil, err
 		}
 	}
+	tenants, err := a.listTenants(sys, p.seed.RunTenants != nil)
+	if err != nil {
+		return nil, err
+	}
+	pending := tenants[:0]
+	for _, t := range tenants {
+		if !done[t.Key] {
+			pending = append(pending, t)
+		}
+	}
+	return pending, nil
+}
+
+// listTenants lists the tenants through Options.Tenants under ctx, refusing those a seed cannot run
+// for: batched is set for RunTenants seeds, which need every tenant's Values.
+func (a *applier) listTenants(ctx context.Context, batched bool) ([]Tenant, error) {
 	columns := len(a.db.TenantColumns())
-	batched := j.prep.seed.RunTenants != nil
 	seen := map[string]bool{}
-	var pending []Tenant
+	var out []Tenant
 	var errs []error
-	for t, err := range a.opts.Tenants(sys, a.db) {
+	for t, err := range a.opts.Tenants(ctx, a.db) {
 		if err != nil {
 			return nil, fmt.Errorf("list tenants: %w", err)
 		}
 		if err := checkTenant(t, seen, batched, columns); err != nil {
 			errs = append(errs, err)
-		} else if !done[t.Key] {
-			pending = append(pending, t)
+		} else {
+			out = append(out, t)
 		}
 		seen[t.Key] = true
 	}
-	return pending, errors.Join(errs...)
+	if err := errors.Join(errs...); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // checkTenant refuses a tenant a seed cannot run for: one without a key, listed twice, without a
@@ -316,7 +371,7 @@ func (t *tenantRun) one(ctx context.Context, unit []Tenant) error {
 	var err error
 	if p.seed.RunTenants != nil {
 		r = a.newRun(p, Tenant{}, unit)
-		err = a.transact(a.system(ctx), r, func(ctx context.Context) error {
+		err = a.transact(a.system(ctx), r, runner(r), func(ctx context.Context) error {
 			if err := writeTenants(ctx, a.db, p, keys); err != nil {
 				return err
 			}
@@ -324,7 +379,7 @@ func (t *tenantRun) one(ctx context.Context, unit []Tenant) error {
 		})
 	} else {
 		r = a.newRun(p, first, nil)
-		err = a.transact(first.Context(ctx), r, func(ctx context.Context) error {
+		err = a.transact(first.Context(ctx), r, runner(r), func(ctx context.Context) error {
 			return writeTenants(ctx, a.db, p, keys)
 		})
 	}

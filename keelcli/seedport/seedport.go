@@ -56,6 +56,7 @@ const (
 	Refused
 	OnceApplied
 	Deferred
+	TenantsAdded
 )
 
 // String names the reason.
@@ -81,6 +82,8 @@ func (k ReasonKind) String() string {
 		return "once applied"
 	case Deferred:
 		return "deferred"
+	case TenantsAdded:
+		return "tenants added"
 	default:
 		return "new"
 	}
@@ -95,7 +98,7 @@ type Reason struct {
 // Runs reports whether the reason makes the seed run.
 func (r Reason) Runs() bool {
 	switch r.Kind {
-	case New, InputChanged, VersionChanged, CodeChanged, Forced:
+	case New, InputChanged, VersionChanged, CodeChanged, Forced, TenantsAdded:
 		return true
 	default:
 		return false

@@ -70,6 +70,13 @@ type Seed struct {
 	// PerTenant runs the seed for every tenant: Run once per tenant, each in its own transaction
 	// with the tenant's scope, or RunTenants once per batch of tenants.
 	PerTenant bool
+	// CreatesTenants declares that the seed may insert tenants: rows Options.Tenants lists. Its run
+	// reports the tenants it did insert with Run.TenantsCreated; once it commits, Apply lists the
+	// tenants again and applies every PerTenant seed the run includes and that is applied (in this
+	// run or an earlier one) to the new tenants, in its usual transactions, before any seed that
+	// runs after it starts. Plan reports those PerTenant seeds as TenantsAdded. A PerTenant seed
+	// cannot create tenants.
+	CreatesTenants bool
 	// Timeout bounds one run of the seed, or of one tenant (one batch with RunTenants) for a
 	// PerTenant seed. Zero means none.
 	Timeout time.Duration

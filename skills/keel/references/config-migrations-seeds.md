@@ -131,6 +131,10 @@ var Plants = Seeds.Add(seed.Seed{
   `seed apply -tenants-only` (`OnlyTenants`).
 - A tenant created at run time: `seed.ApplyTenant(ctx, db, registry, tenant, opts)` in the
   creating transaction; `seed.ErrNotReady` until the seeds were applied once.
+- A seed that creates tenants: `CreatesTenants: true` and `r.TenantsCreated()` when it inserted
+  any. `Apply` then gives the new tenants every applied `PerTenant` seed before the next seed
+  starts; plans show them as `seed.TenantsAdded`, and tenants a run defers stay marked in
+  `keel_meta` until a later run applies them.
 
 ### Data seeds (keel/seed/seedfile)
 
@@ -162,7 +166,13 @@ tables:
   `!include`, `!csv`/`!json` (paths stay inside the seed's directory), `!seq`, `!fake`, `!pick`,
   and fixtures-only `!hash argon2id` and `!env`.
 - `sync`: `own` (reference default: deletes rows it no longer lists), `upsert`, `insert` (default
-  otherwise). `perTenant: true` writes the rows for every tenant.
+  otherwise). `perTenant: true` writes the rows for every tenant; a row's ID there is
+  `DerivedID(prefix, "<table>/<key>@<tenant column values joined with />")`.
+- A row of one tenant (`tenant:`, `forEach:`, its parent's) may `!ref roles/administrator` of a
+  perTenant seed: it gets that tenant's row. Refused from a row of no tenant, from a
+  `business_units` tenant (not one tenant of perTenant seeds) and from the seed that creates the
+  tenant. A seed writing a tenant root table creates tenants, so a fixture creating organizations
+  and a later fixture assigning to their per-tenant roles apply in one `up`.
 - Needs PostgreSQL 17+.
 
 ## keelcli
