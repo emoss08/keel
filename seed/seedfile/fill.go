@@ -77,12 +77,14 @@ func (l *loader) fill(r *row, tenant *named, parent *row) {
 			r.cells = append(r.cells, &cell{col: tc, at: r.at, e: tenantExpr(i)})
 		}
 	case parent != nil:
+		r.tenant = parent.tenant
 		for _, tc := range l.tenantColumns(b, nil) {
 			e := &refExpr{at: r.at, to: parent, col: tc}
 			l.refs = append(l.refs, &pendingRef{e: e, from: r, fromCol: tc, what: "the parent row's tenant"})
 			r.cells = append(r.cells, &cell{col: tc, at: r.at, e: e})
 		}
 	case tenant != nil:
+		r.tenant = tenant
 		l.fillTenant(r, tenant)
 	default:
 		if b.info != nil && len(b.info.m.Tenant) > 0 {

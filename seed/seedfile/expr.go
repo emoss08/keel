@@ -88,7 +88,8 @@ func (e *objectExpr) appendJSON(b []byte, ev *eval) ([]byte, error) {
 
 // idExpr is a row's derived ID: keel.DerivedID(prefix, ident), or a UUIDv8 for uuid columns.
 // ident is base, then for a generated row its key (or "#<index>" without one), then suffix (a
-// generated row's "@<iteration>"), then "@<tenant key>" for a PerTenant seed's row.
+// generated row's "@<iteration>"), extended with the tenant's values for a PerTenant seed's row
+// (tenantIdent).
 type idExpr struct {
 	prefix    string
 	base      string
@@ -114,7 +115,7 @@ func (e *idExpr) appendJSON(b []byte, ev *eval) ([]byte, error) {
 		ident += e.suffix
 	}
 	if e.perTenant {
-		ident += "@" + ev.tenant.Key
+		ident = tenantIdent(ident, ev.tenant.Values)
 	}
 	return appendString(b, deriveID(e.prefix, ident, e.uuid)), nil
 }
@@ -149,12 +150,15 @@ func (e tenantExpr) appendJSON(b []byte, ev *eval) ([]byte, error) {
 }
 
 // refExpr names another row's column (!ref, a tenant root's column, a parent's ID). Load links
-// it to the column's expression, to which it defers.
+// it to the column's expression, to which it defers. scope is set on a ref from a row of one
+// tenant to a perTenant seed's row: the tenant's root row's values of the tenant columns, which
+// the linked expression is evaluated with (scopedExpr).
 type refExpr struct {
-	at   pos
-	to   *row
-	col  string
-	link expr
+	at    pos
+	to    *row
+	col   string
+	link  expr
+	scope []*refExpr
 }
 
 func (e *refExpr) appendJSON(b []byte, ev *eval) ([]byte, error) { return e.link.appendJSON(b, ev) }
@@ -207,6 +211,8 @@ func staticJSON(e expr) ([]byte, bool) {
 		if v.link != nil {
 			return staticJSON(v.link)
 		}
+	case *scopedExpr:
+		return v.static()
 	}
 	return nil, false
 }

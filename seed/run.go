@@ -42,6 +42,7 @@ type Run struct {
 	inserted atomic.Int64
 	updated  atomic.Int64
 	deleted  atomic.Int64
+	created  atomic.Bool
 	rnd      *rand.Rand
 	limit    int
 	batch    []Tenant
@@ -101,6 +102,11 @@ func (r *Run) Changed(inserted, updated, deleted int64) {
 	r.deleted.Add(deleted)
 	r.rows.Add(inserted + updated + deleted)
 }
+
+// TenantsCreated reports that the run inserted tenants (rows Options.Tenants lists), so Apply
+// gives them the PerTenant seeds once the seed commits. Only a seed that declares CreatesTenants
+// may call it; a run of another seed that does fails. It is safe for concurrent use.
+func (r *Run) TenantsCreated() { r.created.Store(true) }
 
 // Change records one changed row for the Report and plan diffs, keeping the first
 // Options.ChangeLimit of the seed's run. It records only what to show; report the counts with

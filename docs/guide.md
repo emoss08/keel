@@ -4321,6 +4321,7 @@ var CustomerDefaults = Seeds.Add(seed.Seed{
 | `Fingerprint` | `func() (string, error)` whose result joins the fingerprint, for data built from code; an error fails the seed's validation |
 | `Version` | joins the fingerprint; bump it when a change to `Run` changes what it writes |
 | `PerTenant` | `Run` runs once per tenant, each in its own transaction with the tenant's scope |
+| `CreatesTenants` | the seed may insert tenants (rows `Options.Tenants` lists); its run reports them with `r.TenantsCreated()`, and the run's `PerTenant` seeds are applied to them before any later seed starts ([Tenants created during a run](#tenants-created-during-a-run)) |
 | `Timeout` | bounds one run (one tenant, or one batch with `RunTenants`, of a `PerTenant` seed) |
 | `Run` | the work; idempotent upserts for reference data, plain creates for fixtures |
 | `RunTenants` | instead of `Run` on a `PerTenant` seed: the work for a batch of pending tenants, below |
@@ -4328,8 +4329,8 @@ var CustomerDefaults = Seeds.Add(seed.Seed{
 `seed.Merge(reference.Seeds, fixtures.Seeds)` combines registries, for a development binary that
 applies both. `Registry.Validate`, `Plan` and `Apply` report every problem at once (`errors.Join`):
 missing or duplicate names, a missing `Kind` or `Run`, `After` seeds outside the registry, cycles,
-a reference or once seed after a fixture, a `PerTenant` once seed, neither or both of `Run` and
-`RunTenants`, `RunTenants` without `PerTenant`, a failing `Fingerprint`, and unreadable inputs. `Registry.Seeds()` returns the seeds in
+a reference or once seed after a fixture, a `PerTenant` once seed, a `PerTenant` seed that
+`CreatesTenants`, neither or both of `Run` and `RunTenants`, `RunTenants` without `PerTenant`, a failing `Fingerprint`, and unreadable inputs. `Registry.Seeds()` returns the seeds in
 dependency order, each with its `After`, for a tool that draws the graph.
 
 ### Applying
@@ -4371,18 +4372,57 @@ report, err := reference.Seeds.Apply(ctx, db, seed.Options{
   later: those seeds and every seed after one are `seed.Deferred`. `Options.OnlyTenants` runs only
   the `PerTenant` seeds. A deploy over many tenants runs `up -tenants=defer`, and a worker drains
   the rest with `seed apply -tenants-only`.
+- **Created tenants.** Tenants a `CreatesTenants` seed inserts get the `PerTenant` seeds in the
+  same run, below.
 - **Locking.** A run holds a session advisory lock, polled so a waiting process holds no
   transaction open; a second process waits and reports `LockWait` events about every second,
   naming the backend that holds the lock. Run seeds against Postgres directly, not through a
   transaction-mode pooler.
 - **Bookkeeping.** `Apply` creates `keel_seeds`, `keel_seed_tenants`, `keel_seed_runs`,
   `keel_seed_rows` and `keel_meta` on first use. They hold no tenant data and are not tenant tables.
+  `keel_meta` also holds a `new_tenants/<seed>` mark per `PerTenant` seed that owes tenants a seed
+  created (below).
 - **History.** Every run of a seed (every batch of a `RunTenants` seed) is a row of
   `keel_seed_runs` with its run ID (`Report.RunID`), tenants, fingerprint, environment,
   `Options.Revision` and `Options.Version`, duration, rows, changes, outcome and error. An applied
   run's row commits with its data; a failed one is written afterwards in a transaction of its own.
   `seed.History(ctx, db, seed.HistoryRequest{Name: "plants", Limit: 20})` reads them newest first
   (default 50).
+
+#### Tenants created during a run
+
+A seed that inserts tenants (a fixture creating the development organizations) declares
+`CreatesTenants: true` and calls `r.TenantsCreated()` when its run inserted any; a run that calls
+it without the declaration fails, and a `PerTenant` seed cannot declare it. When such a seed
+commits, `Apply` lists the tenants again through `Options.Tenants` and applies every `PerTenant`
+seed the run includes that is already applied (earlier in this run, or in an earlier run) to the
+tenants not yet applied with its fingerprint, in the transactions it always uses (one per tenant
+under `Tenant.Context`, or one per `TenantBatch` under the system scope), before any seed that
+runs after the creator starts. So a later fixture can name the rows a per-tenant reference seed
+gives the new tenants. The catch-up's tenants and rows are added to the `PerTenant` seed's result,
+and reported as its `TenantStart` and `TenantEnd` events. A run where no seed reports created
+tenants lists nothing again.
+
+- **Plans.** When a `CreatesTenants` seed runs, every applied `PerTenant` seed runs as
+  `seed.TenantsAdded` ("applied; runs for the tenants default_tenancy create"), and one that runs
+  anyway names the creators in its `Detail`.
+- **Marks.** The creator's transaction marks every `PerTenant` seed in `keel_meta`
+  (`new_tenants/<seed>`, holding a token of the run and creation); a seed's pass over its tenants
+  clears its mark when the mark still holds the token its listing covered. A seed still marked
+  (the run deferred tenants, `Only` excluded the seed, a catch-up failed, the process died) is
+  `seed.TenantsAdded` in the next plan and `seed.Changed` in `Status`, and runs for the tenants it
+  owes.
+- **Deferring.** With `SkipTenants` the creator runs and marks, and the `PerTenant` seeds and every
+  seed after them are `Deferred`; `OnlyTenants` or the next full run applies the new tenants.
+- **Failure.** A failed catch-up fails the creator's result (its rows stay committed) and stops
+  the run; the marks make the next run finish it.
+- **Concurrency.** With `Parallel` above 1, a `PerTenant` seed still running when the creator
+  commits checks for new tenants when it finishes; catch-ups run one at a time and the creator
+  holds no transaction slot while they run.
+- **Rollback (`-diff`).** The creator's rolled back transaction lists the tenants before and after
+  its run and runs every `RunTenants` seed of the run for the new ones inside it, so the preview
+  counts them; a `Run` seed (tenant scoped) cannot run inside that transaction and is not
+  previewed for them.
 
 `seed.Tenant` is `{Key, Name, Context, Values}`: `Key` is stable and unique, `Context` returns the
 context with the tenant's scope, the one `keel.Config.Tenant` reads, and `Values` holds its tenant
@@ -4447,6 +4487,7 @@ name without a database, for keying work on what the seeds are made of (keeltest
 | `seed.Excluded` | no | not selected by `Only` |
 | `seed.OnceApplied` | no | a once seed that already ran |
 | `seed.Deferred` | no | a `PerTenant` seed (or one after it) left for later by `SkipTenants`/`OnlyTenants` |
+| `seed.TenantsAdded` | yes | an applied `PerTenant` seed owing tenants a `CreatesTenants` seed of this run, or of an earlier one, created |
 | `seed.Refused` | no | a fixture on a production database |
 
 `keel_seeds` stores each input's hash, so a plan names the file that changed, and
@@ -4478,6 +4519,7 @@ seed.Production`, fails with `seed.ErrRefused` before anything runs, whichever b
 | `r.Rand()` | a PCG generator seeded from the seed's name, fingerprint and tenant key: the same data on every machine |
 | `r.Count(n)` | adds to the rows the report shows; feed it `Copy`, `CreateOrSkip`, `Upsert` results |
 | `r.Changed(inserted, updated, deleted)` | reports what the seed changed (and adds it to the rows); `keel_seed_runs`, `seed plan -diff` and `keeltest.Idempotent` read it |
+| `r.TenantsCreated()` | reports that the run inserted tenants; only for a `CreatesTenants` seed |
 | `r.Change(seed.Change{...})` | records one changed row (table, `ActionInsert`/`ActionUpdate`/`ActionDelete`, key, changed columns); the first `ChangeLimit` are kept |
 | `seed.YAML[T](r, path)` | decodes YAML with `github.com/goccy/go-yaml`; a duplicated key is an error |
 | `seed.JSON[T](r, path)` | decodes JSON with the database's codec (`keel.Config.JSON`) |
@@ -4656,7 +4698,7 @@ tables:
 ```
 
 File keys: `kind`, `description`, `after` (seed names), `perTenant: true` (the seed runs once per
-tenant through `RunTenants`, its rows get that tenant's columns and its keys `key@<tenant key>`;
+tenant through `RunTenants`, its rows get that tenant's columns and IDs derived per tenant, below;
 it names no tenants itself), `tenant` (the default for its blocks), `tables`. Block keys: `table`,
 `sync` (`insert`, `upsert`, `own`), `on` (the columns an upsert or own block matches on; the
 primary key when absent), `tenant` or `forEach`, and one of `rows` or `generate` (fixtures only).
@@ -4678,11 +4720,65 @@ be `!include path` of another YAML file.
 Paths in `!include`, `!csv` and `!json` are relative to the seed file and may not leave its
 directory (no `..`, no absolute paths, no backslashes).
 
-Rules Load enforces: a reference or once seed never names a fixture's row; only perTenant seeds
-name a perTenant seed's rows; keys are unique per table; tenant columns come from `tenant:`,
-`forEach:` or the parent, never written; refs follow the manifest's references (a `role_id` ref
-must name a `roles` row); enum values must be the type's labels; seeds and blocks that name each
-other in a cycle are refused with the path of the cycle.
+Rules Load enforces: a reference or once seed never names a fixture's row; a perTenant seed's rows
+are named only from perTenant seeds or from rows of one tenant (below); keys are unique per table;
+tenant columns come from `tenant:`, `forEach:` or the parent, never written; refs follow the
+manifest's references (a `role_id` ref must name a `roles` row); enum values must be the type's
+labels; seeds and blocks that name each other in a cycle are refused with the path of the cycle.
+
+#### Per-tenant rows and the tenants a fixture creates
+
+A perTenant seed's keyed row has one ID per tenant: `keel.DerivedID(prefix, "<table>/<key>@<v1>/<v2>")`,
+where `v1, v2, …` are the tenant's tenant column values in `Tenants.Columns` order (an
+organization's `id` and `business_unit_id`). The seed takes them from `seed.Tenant.Values`; a ref
+takes them from the tenant root row, through `Tenants.Roots`. Neither uses `seed.Tenant.Key`, so
+`Apply`, `seed.ApplyTenant` with any key the application chooses, and a ref all derive the same ID.
+A tenant value holding `/` is refused, so no two tenants share an ID.
+
+A row of one tenant (its own `tenant:`, its block's or file's, a `forEach:` iteration's, or its
+parent's) may `!ref` a perTenant seed's row: the ref is that row as the perTenant seed writes it
+for the row's tenant, and orders the seed after the perTenant seed like any ref. Load refuses it
+from a row of no tenant, from a tenant root that does not fill every tenant column (a
+`business_units` tenant is not one tenant of the perTenant seeds), and when the referring seed
+itself declares the tenant's root row, since the perTenant seed reaches a tenant only once the seed
+that creates it commits. A seed that writes a tenant root table is `CreatesTenants`: when it
+inserts a root row, `Apply` gives the new tenants the perTenant seeds before the next seed starts
+([Tenants created during a run](#tenants-created-during-a-run)). So on a fresh database one `up`
+applies all three of:
+
+```yaml
+# seeds/administrator_role.yaml
+perTenant: true
+tables:
+  - table: roles
+    rows: [{key: administrator, name: Administrator, kind: Administrator}]
+```
+
+```yaml
+# fixtures/default_tenancy.yaml
+tables:
+  - table: business_units
+    rows: [{key: default, name: Default}]
+  - table: organizations
+    tenant: business_units/default
+    rows: [{key: acme, name: Acme}, {key: globex, name: Globex}]
+  - table: users
+    tenant: business_units/default
+    rows: [{key: devadmin, name: Development Administrator, username: devadmin}]
+```
+
+```yaml
+# fixtures/development_administrator.yaml
+tables:
+  - table: role_assignments
+    forEach: [organizations/acme, organizations/globex]
+    rows: [{role_id: !ref roles/administrator, user_id: !ref users/devadmin}]
+```
+
+`administrator_role` runs first (for the tenants there are), `default_tenancy` creates two
+organizations and both get their Administrator role, and `development_administrator` assigns the
+user to each organization's own role. A later fixture that adds an organization makes
+`administrator_role` run again as `tenants added` for it alone.
 
 Writes are set based: per block, one `MERGE` per 5,000 rows over `jsonb_to_recordset`, updating
 only the columns whose values differ and bumping the manifest's `version` and `updated_at`

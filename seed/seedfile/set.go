@@ -126,6 +126,7 @@ func (s *Set) registry() *seed.Registry {
 		sd := seed.Seed{Name: f.name, Kind: f.kind, Description: f.description, PerTenant: f.perTenant,
 			Version: formatVersion, Inputs: seed.Files(f.src.fsys, append([]string{f.path}, f.src.files...)...),
 			Fingerprint: fingerprintOnce(func() string { return s.fingerprint(f) })}
+		sd.CreatesTenants = s.createsTenants(f)
 		if f.perTenant {
 			sd.RunTenants = func(ctx context.Context, r *seed.Run, tenants []seed.Tenant) error {
 				return s.runTenants(ctx, r, f, tenants)
@@ -148,6 +149,20 @@ func (s *Set) registry() *seed.Registry {
 	return g
 }
 
+// createsTenants reports whether f, a seed that is not perTenant, writes a tenant root table
+// (Tenants.Roots), and so may insert tenants.
+func (s *Set) createsTenants(f *seedFile) bool {
+	if f.perTenant {
+		return false
+	}
+	for _, b := range f.blocks {
+		if _, ok := s.cfg.Tenants.Roots[b.table]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 // runTenants runs a perTenant seed for a batch of tenants.
 func (s *Set) runTenants(ctx context.Context, r *seed.Run, f *seedFile, tenants []seed.Tenant) error {
 	ts := make([]*seed.Tenant, len(tenants))
@@ -156,6 +171,9 @@ func (s *Set) runTenants(ctx context.Context, r *seed.Run, f *seedFile, tenants 
 		if len(t.Values) != len(s.cfg.Tenants.Columns) {
 			return fmt.Errorf("seedfile: %s: tenant %s has %d tenant values, want one per tenant column (%v)",
 				f.at.file, t.Key, len(t.Values), s.cfg.Tenants.Columns)
+		}
+		if err := checkTenantValues(t.Values); err != nil {
+			return fmt.Errorf("seedfile: %s: tenant %s: %w", f.at.file, t.Key, err)
 		}
 		ts[i] = t
 	}

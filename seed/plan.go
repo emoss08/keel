@@ -40,6 +40,11 @@ const (
 	// Deferred: the seed would run, but Options.SkipTenants or Options.OnlyTenants leaves it for
 	// another run.
 	Deferred
+	// TenantsAdded: the PerTenant seed is applied, but tenants were created that it has not been
+	// applied to: by a CreatesTenants seed this run runs, or by an earlier run that left them
+	// pending (Options.SkipTenants, Options.Only, a failure). It runs for the tenants not yet
+	// applied with its fingerprint.
+	TenantsAdded
 )
 
 // String returns the reason in lower case.
@@ -67,12 +72,14 @@ func (r Reason) String() string {
 		return "once applied"
 	case Deferred:
 		return "deferred"
+	case TenantsAdded:
+		return "tenants added"
 	}
 	return "unknown"
 }
 
 // Runs reports whether a seed with this reason runs.
-func (r Reason) Runs() bool { return r >= New && r <= Forced }
+func (r Reason) Runs() bool { return r >= New && r <= Forced || r == TenantsAdded }
 
 // Plan is what Apply would do.
 type Plan struct {
@@ -143,20 +150,76 @@ func (gr *graph) plan(st *state, opts Options) (Plan, error) {
 		return Plan{}, err
 	}
 	production := st.env == Production || opts.Environment == Production
-	p := Plan{Environment: st.env, Seeds: make([]PlanItem, len(gr.seeds))}
-	deferred := map[*Seed]bool{}
+	base := make([]PlanItem, len(gr.seeds))
 	for i, ps := range gr.seeds {
 		it := decide(ps, st.seeds[ps.seed.Name], included[ps.seed], forced[ps.seed], production)
 		it.TenantsApplied = st.tenants[tenantKey{ps.seed.Name, ps.fingerprint}]
-		if it.Run {
-			if detail := deferral(ps.seed, opts, deferred); detail != "" {
-				it.Reason, it.Run, it.Detail = Deferred, false, detail
-				deferred[ps.seed] = true
-			}
+		if _, marked := st.newTenants[ps.seed.Name]; marked && owesTenants(it) {
+			it.Reason, it.Run = TenantsAdded, true
+			it.Detail = "applied, but a seed created tenants since that it was not applied to"
 		}
-		p.Seeds[i] = it
+		base[i] = it
 	}
-	return p, nil
+	items := deferAll(base, opts)
+	if creators := creating(items); len(creators) > 0 {
+		addCreatedTenants(base, creators)
+		items = deferAll(base, opts)
+	}
+	return Plan{Environment: st.env, Seeds: items}, nil
+}
+
+// deferAll returns a copy of items with every seed that would run but is left for another run
+// Deferred, in dependency order.
+func deferAll(items []PlanItem, opts Options) []PlanItem {
+	out := slices.Clone(items)
+	deferred := map[*Seed]bool{}
+	for i := range out {
+		it := &out[i]
+		if !it.Run {
+			continue
+		}
+		if detail := deferral(it.Seed, opts, deferred); detail != "" {
+			it.Reason, it.Run, it.Detail = Deferred, false, detail
+			deferred[it.Seed] = true
+		}
+	}
+	return out
+}
+
+// creating returns the names of the CreatesTenants seeds of items that run.
+func creating(items []PlanItem) []string {
+	var out []string
+	for _, it := range items {
+		if it.Run && it.Seed.CreatesTenants {
+			out = append(out, it.Seed.Name)
+		}
+	}
+	return out
+}
+
+// owesTenants reports whether a PerTenant seed's item, which does not run, is applied and so owes
+// new tenants its rows: up to date, or a fixture applied and unchanged since. A drifted fixture is
+// not applied to new tenants, since its file no longer says what it wrote.
+func owesTenants(it PlanItem) bool {
+	return it.Seed.PerTenant && (it.Reason == UpToDate || it.Reason == FixtureApplied && !it.Drifted)
+}
+
+// addCreatedTenants makes every applied PerTenant seed of items run as TenantsAdded, since the
+// CreatesTenants seeds named in creators run, and names the creators in the detail of every
+// PerTenant seed that runs: Apply applies them to the tenants the creators insert. A run that
+// defers tenants then defers them, and the seeds that run after them, so the created tenants stay
+// pending for a later run.
+func addCreatedTenants(items []PlanItem, creators []string) {
+	also := "the tenants " + strings.Join(creators, ", ") + " create"
+	for i := range items {
+		it := &items[i]
+		switch {
+		case owesTenants(*it):
+			it.Reason, it.Run, it.Detail = TenantsAdded, true, "applied; runs for "+also
+		case it.Run && it.Seed.PerTenant:
+			it.Detail += "; then for " + also
+		}
+	}
 }
 
 // deferral explains why a seed that would run is left for another run, or returns "" when it runs.

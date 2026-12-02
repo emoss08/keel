@@ -177,6 +177,9 @@ func (g *Registry) Prune(ctx context.Context, db *keel.DB) ([]string, error) {
 		if _, err := keel.Exec(ctx, db, deleteSeedRows, pruned); err != nil {
 			return err
 		}
+		if _, err := keel.Exec(ctx, db, deleteNewTenantsOf, pruned, newTenantsKey); err != nil {
+			return err
+		}
 		_, err = keel.Exec(ctx, db, deleteSeeds, pruned)
 		return err
 	})

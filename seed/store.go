@@ -91,7 +91,7 @@ const (
 	selectTenantCounts = `SELECT name, fingerprint, count(*) FROM keel_seed_tenants GROUP BY name, fingerprint
     ORDER BY name, fingerprint`
 	selectDoneTenants = `SELECT tenant FROM keel_seed_tenants WHERE name = $1 AND fingerprint = $2`
-	selectEnv         = `SELECT value FROM keel_meta WHERE key = $1`
+	selectMeta        = `SELECT key, value FROM keel_meta WHERE key = $1 OR starts_with(key, $2)`
 	deleteSeeds       = `DELETE FROM keel_seeds WHERE name = ANY($1::text[])`
 	deleteSeedTenants = `DELETE FROM keel_seed_tenants WHERE name = ANY($1::text[])`
 	deleteSeedRows    = `DELETE FROM keel_seed_rows WHERE seed = ANY($1::text[])`
@@ -138,18 +138,20 @@ type stored struct {
 type tenantKey struct{ name, fingerprint string }
 
 // state is what the database records about seeds. names lists every seed with a row in
-// keel_seeds or keel_seed_tenants; ready reports that every bookkeeping table exists.
+// keel_seeds or keel_seed_tenants, or a new tenants mark; newTenants holds the token of each PerTenant seed marked as not
+// yet applied to tenants a seed created; ready reports that every bookkeeping table exists.
 type state struct {
-	seeds   map[string]*stored
-	names   []string
-	tenants map[tenantKey]int
-	env     Env
-	ready   bool
+	seeds      map[string]*stored
+	names      []string
+	tenants    map[tenantKey]int
+	newTenants map[string]string
+	env        Env
+	ready      bool
 }
 
 // loadState reads the bookkeeping tables. Tables that do not exist yet read as empty.
 func loadState(ctx context.Context, q querier) (*state, error) {
-	st := &state{seeds: map[string]*stored{}, tenants: map[tenantKey]int{}}
+	st := &state{seeds: map[string]*stored{}, tenants: map[tenantKey]int{}, newTenants: map[string]string{}}
 	var seeds, tenants, meta, runs, owned bool
 	err := queryRows(ctx, q, selectTables, nil, func(rows pgx.Rows) error {
 		return rows.Scan(&seeds, &tenants, &meta, &runs, &owned)
@@ -169,10 +171,7 @@ func loadState(ctx context.Context, q querier) (*state, error) {
 		}
 	}
 	if meta {
-		err := queryRows(ctx, q, selectEnv, []any{envKey}, func(rows pgx.Rows) error {
-			return rows.Scan(&st.env)
-		})
-		if err != nil {
+		if err := queryRows(ctx, q, selectMeta, []any{envKey, newTenantsKey}, st.scanMeta); err != nil {
 			return nil, err
 		}
 	}
@@ -193,6 +192,22 @@ func (st *state) scanSeed(rows pgx.Rows) error {
 	s.duration = time.Duration(ms) * time.Millisecond
 	st.seeds[s.name] = s
 	st.names = append(st.names, s.name)
+	return nil
+}
+
+func (st *state) scanMeta(rows pgx.Rows) error {
+	var key, value string
+	if err := rows.Scan(&key, &value); err != nil {
+		return err
+	}
+	if name, ok := newTenantsSeed(key); ok {
+		st.newTenants[name] = value
+		if _, ok := st.seeds[name]; !ok && !slices.Contains(st.names, name) {
+			st.names = append(st.names, name)
+		}
+	} else {
+		st.env = Env(value)
+	}
 	return nil
 }
 

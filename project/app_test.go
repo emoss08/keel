@@ -157,6 +157,19 @@ databases:
 	for range a.Tenants(t.Context(), kdb) {
 		break
 	}
+	var listed []string
+	for tn, err := range db.ListTenants()(t.Context(), kdb) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		listed = append(listed, tn.Key)
+	}
+	if !slices.Equal(listed, []string{"o1/b1", "o2/b1"}) {
+		t.Fatalf("ListTenants %v", listed)
+	}
+	if (&Database{}).ListTenants() != nil {
+		t.Fatal("a database without tenants.list has a lister")
+	}
 	for _, c := range []struct{ list, want string }{
 		{"SELECT id, name FROM orgs", "project: list tenants: it returns 2 columns; want the 2 tenant columns, then a name"},
 		{"SELECT id, NULL::text, name FROM orgs", "project: list tenants: can't scan into dest[1]"},

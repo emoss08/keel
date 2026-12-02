@@ -34,6 +34,8 @@ func carriesSecret(e expr) bool {
 		}
 	case *refExpr:
 		return v.link != nil && carriesSecret(v.link)
+	case *scopedExpr:
+		return carriesSecret(v.e)
 	case *pickExpr:
 		for _, item := range v.from {
 			if carriesSecret(item) {

@@ -325,6 +325,11 @@ func (w *writer) statement(ctx context.Context, g *group, units []unit) error {
 		}
 	}
 	w.run.Changed(inserted, updated, 0)
+	if inserted > 0 && w.run.Seed.CreatesTenants {
+		if _, root := w.set.cfg.Tenants.Roots[g.b.table]; root {
+			w.run.TenantsCreated()
+		}
+	}
 	if err := w.writeEvents(ctx, g.b.at); err != nil {
 		return err
 	}

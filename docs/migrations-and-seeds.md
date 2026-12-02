@@ -338,6 +338,14 @@ the design below:
   transaction of its own when it fails, so failures are kept. A `RunTenants` seed writes one row per
   batch. `seed.History(ctx, db, seed.HistoryRequest{Name, Limit})` reads them newest first
   (`Report.RunID` names a run's rows); `seed history` prints them.
+- A seed that inserts tenants declares `Seed.CreatesTenants` and calls `Run.TenantsCreated()`;
+  once it commits, `Apply` lists the tenants again and applies every `PerTenant` seed the run
+  includes that is applied (in this run or an earlier one) to the new tenants, in its usual
+  transactions, before any later seed starts. Plans show those seeds as `seed.TenantsAdded`. The
+  creator's transaction marks every `PerTenant` seed in `keel_meta` (`new_tenants/<seed>`), so
+  tenants a run leaves pending (`SkipTenants`, `Only`, a failure) are `TenantsAdded` in the next
+  plan; a `Rollback` run previews the `RunTenants` seeds for the new tenants inside the creator's
+  transaction ([guide](guide.md#tenants-created-during-a-run)).
 - `seed.ApplyTenant(ctx, db, registry, tenant, opts)` applies every `PerTenant` reference seed for
   one tenant, for an application that creates tenants at run time: in the transaction on `ctx` when
   there is one (so the tenant and its seeded rows commit together), else in one transaction per
@@ -429,8 +437,10 @@ report, err := reference.Seeds.Apply(ctx, db, seed.Options{
 - **Tenants.** A `PerTenant` seed runs one transaction per tenant, with the tenant's scope on the context
   so keel fills tenant columns and row-level security applies. Up to `Parallel` tenants run at once, and
   progress is recorded per tenant in `keel_seed_tenants`, so a run that fails at tenant 4,000 of 9,000
-  resumes there. New tenants get their data from the application's own tenant bootstrap when they are
-  created; the per-tenant seed reconciles existing ones when its fingerprint changes.
+  resumes there. Tenants the application creates get their data from `seed.ApplyTenant` in the
+  transaction that creates them, tenants a seed creates from `Apply` right after that seed (it
+  declares `CreatesTenants`); the per-tenant seed reconciles existing ones when its fingerprint
+  changes.
 - **Locking.** A run holds the seed advisory lock, so two deploys never seed at once.
 - **Data.** Reference data is embedded in `cmd/db`, so the Dockerfile copies no data directory. Large
   sets read as CSV stream straight into `Copy`.
@@ -485,6 +495,11 @@ and databases). Where the build differs from or adds to the plan:
   deletes run before writes, child tables first, so a row that moves from one key to another under
   a unique constraint does not collide with itself. Tables a seed no longer writes at all are
   reconciled too.
+- A perTenant seed's row ID is derived from `<table>/<key>@` and the tenant's tenant column values
+  joined with `/`, never from `seed.Tenant.Key`, so a row of one tenant (`tenant:`, `forEach:`, a
+  parent's) can `!ref` it: the ref resolves to that tenant's row, statically, from the tenant root
+  row's columns. A seed writing a tenant root table is `CreatesTenants`, so the tenants it inserts
+  get the perTenant seeds before a later seed refers to their rows.
 - Generated rows (`generate:`) cannot be named by `!ref`: they have no keys. `!pick` names keyed
   rows only.
 - A `!lookup` returns the column the manifest's reference points at, else the looked-up table's

@@ -77,7 +77,10 @@ type row struct {
 	label string
 	ident string
 	iter  string
-	cells []*cell
+	// tenant is the tenant root row the row belongs to (its own, its block's or file's, its forEach
+	// iteration's, or its parent's); nil for a row of no tenant and for a perTenant seed's rows.
+	tenant *named
+	cells  []*cell
 	// keyExpr and genBase are a generated row template's key and the start of its rows' identity.
 	keyExpr expr
 	genBase string
