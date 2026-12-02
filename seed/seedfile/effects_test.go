@@ -298,13 +298,13 @@ func TestEffectsLoadRefuses(t *testing.T) {
 			cfg.Effects = cfg.Effects[2:]
 		}, want: []string{
 			"seedfile: effects[0] (t): payload must be a JSON object",
-			"seedfile: effects[1] (t): payload is not one JSON object: unexpected end of JSON input",
-			"seedfile: effects[2] (t): payload is not one JSON object: more than one JSON value",
-			"seedfile: effects[3] (t): payload is not one JSON object: invalid character '}' after array element",
-			"seedfile: effects[4] (t): payload is not one JSON object: invalid character ']' after object key:value pair",
-			"seedfile: effects[5] (t): payload must be a JSON object",
-			"seedfile: effects[6] (t): payload is not one JSON object: missing value after object key",
-			"seedfile: effects[7] (t): payload is not one JSON object: unexpected end of JSON input",
+			"seedfile: effects[1] (t): payload is not valid JSON (line 1, column 7)",
+			"seedfile: effects[2] (t): payload is not valid JSON (line 1, column 10)",
+			"seedfile: effects[3] (t): payload is not valid JSON (line 1, column 9)",
+			"seedfile: effects[4] (t): payload is not valid JSON (line 1, column 14)",
+			"seedfile: effects[5] (t): payload is not valid JSON (line 1, column 2)",
+			"seedfile: effects[6] (t): payload is not valid JSON (line 1, column 7)",
+			"seedfile: effects[7] (t): payload is not valid JSON (line 1, column 8)",
 			"seedfile: effects[8] (t): payload /a/0: business_units has no column nope",
 			`seedfile: effects[8] (t): payload /a/1/b~0~1c: unknown value "$tenant.nope" ($row.<column>, ` +
 				`$tenant.<column>, $event.id, $event.type, $event.occurredAt)`,

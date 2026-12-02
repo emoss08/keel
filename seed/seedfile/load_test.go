@@ -343,7 +343,7 @@ tables:
 				"seedfile: fixtures/data/bad.csv:2:6: extraneous or missing \" in quoted-field",
 				"seedfile: fixtures/data/empty.csv:1:1: the file has no header",
 				"seedfile: fixtures/data/dup.csv:1:1: header column 2 is empty or repeated",
-				"seedfile: fixtures/data/bad.json:2:1: invalid character '}' looking for beginning of value",
+				"seedfile: fixtures/data/bad.json:2:12: the file is not valid JSON",
 				"seedfile: fixtures/data/notarray.json:1:1: the file must be a JSON array of objects, one per row",
 			}},
 	}

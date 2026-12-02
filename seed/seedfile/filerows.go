@@ -81,6 +81,10 @@ func (l *loader) jsonRows(at pos, x node) []rowItem {
 		return nil
 	}
 	file := x.d.src.name(p)
+	if line, col, bad := jsonInvalid(data); bad {
+		l.ps.add(pos{file: file, line: line, col: col}, "the file is not valid JSON")
+		return nil
+	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	if tok, err := dec.Token(); err != nil || tok != json.Delim('[') {
 		l.ps.add(pos{file: file, line: 1, col: 1}, "the file must be a JSON array of objects, one per row")
@@ -100,12 +104,6 @@ func (l *loader) jsonRows(at pos, x node) []rowItem {
 		}
 		item.fields = fields
 		out = append(out, item)
-	}
-	end := pos{file: file, line: lineAt(data, dec.InputOffset()), col: 1}
-	if _, err := dec.Token(); err != nil {
-		l.ps.add(end, "the array does not end: %v", err)
-	} else if dec.More() {
-		l.ps.add(end, "the file holds more than the array")
 	}
 	return out
 }

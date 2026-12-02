@@ -3,8 +3,6 @@ package seedfile
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
-	"io"
 	"maps"
 	"slices"
 	"strconv"
@@ -79,6 +77,10 @@ func (c *templateCompiler) compile(raw json.RawMessage, consts map[string]json.R
 	if len(bytes.TrimSpace(raw)) == 0 {
 		raw = json.RawMessage("{}")
 	}
+	if line, col, bad := jsonInvalid(raw); bad {
+		c.fail("payload is not valid JSON (line %d, column %d)", line, col)
+		return nil
+	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
@@ -86,15 +88,8 @@ func (c *templateCompiler) compile(raw json.RawMessage, consts map[string]json.R
 		return nil
 	}
 	written, err := c.members(dec, "")
-	if err == nil {
-		if _, err = dec.Token(); err == nil {
-			err = errors.New("more than one JSON value")
-		} else if errors.Is(err, io.EOF) {
-			err = nil
-		}
-	}
 	if err != nil {
-		c.fail("payload is not one JSON object: %v", err)
+		c.fail("payload is not valid JSON: %v", err)
 		return nil
 	}
 	for _, name := range slices.Sorted(maps.Keys(consts)) {

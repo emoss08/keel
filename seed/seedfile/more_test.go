@@ -26,7 +26,7 @@ tables:
 `, "data/bad.json", "{"), want: []string{
 			"seedfile: fixtures/a.yaml:4:25: .inf cannot be written to a column",
 			"seedfile: fixtures/a.yaml:5:25: .nan cannot be written to a column",
-			"seedfile: fixtures/a.yaml:6:25: data/bad.json is not JSON: unexpected end of JSON input",
+			"seedfile: fixtures/a.yaml:6:25: data/bad.json is not valid JSON (line 1, column 1)",
 			`seedfile: fixtures/a.yaml:7:25: !ago takes a duration such as 90m, 36h, 7d or 2w, not "1.2.3d"`,
 			`seedfile: fixtures/a.yaml:8:25: !ago takes a duration such as 90m, 36h, 7d or 2w, not "1.2.3h"`,
 		}},
@@ -231,8 +231,8 @@ func TestLoadRefusesJSONRows(t *testing.T) {
 		"seedfile: fixtures/j1.json:1:1: a row must be a JSON object, not string",
 		"seedfile: fixtures/j2.json:1:1: a row must be a JSON object, not bool",
 		"seedfile: fixtures/j3.json:1:1: a row must be a JSON object, not null",
-		"seedfile: fixtures/j4.json:1:1: object member name must be a string",
-		"seedfile: fixtures/j5.json:1:1: invalid character ']' after object key:value pair",
+		"seedfile: fixtures/j4.json:1:3: the file is not valid JSON",
+		"seedfile: fixtures/j5.json:1:9: the file is not valid JSON",
 	})
 }
 

@@ -233,9 +233,13 @@ func (c *compiler) jsonFile(at pos, x node, rel string) expr {
 		c.l.ps.addErr(err)
 		return jsonNull
 	}
+	if line, col, bad := jsonInvalid(data); bad {
+		c.l.ps.add(at, "%s is not valid JSON (line %d, column %d)", rel, line, col)
+		return jsonNull
+	}
 	var buf bytes.Buffer
 	if err := json.Compact(&buf, data); err != nil {
-		c.l.ps.add(at, "%s is not JSON: %v", rel, err)
+		c.l.ps.add(at, "%s is not valid JSON", rel)
 		return jsonNull
 	}
 	return litExpr(buf.Bytes())
