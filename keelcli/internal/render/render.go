@@ -92,6 +92,15 @@ func Count(n int64) string {
 	return b.String()
 }
 
+// Changes formats the rows a seed inserted, updated and deleted: "+17 ~2 -1", or "" when it
+// changed none.
+func Changes(inserted, updated, deleted int64) string {
+	if inserted == 0 && updated == 0 && deleted == 0 {
+		return ""
+	}
+	return "+" + Count(inserted) + " ~" + Count(updated) + " -" + Count(deleted)
+}
+
 // Size formats a byte count: 512 B, 48 MB, 1.2 GB.
 func Size(n int64) string {
 	const unit = 1024

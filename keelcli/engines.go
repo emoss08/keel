@@ -90,7 +90,7 @@ func (s *session) engines() *engines {
 
 // seedOptions are the seed options every run uses.
 func (s *session) seedOptions() seed.Options {
-	return seed.Options{Tenants: s.app.Tenants, System: s.app.System, Parallel: s.app.Parallel}
+	return seed.Options{Tenants: s.app.Tenants, System: s.app.System, Parallel: s.app.Parallel, Version: s.app.Version, Revision: s.app.Revision}
 }
 
 // migrationsConfig configures the migration adapter from the App.
@@ -119,16 +119,23 @@ func (s *session) facts() factsport.Facts { return s.engines().facts }
 // environments records the environment mark, nil when the App cannot.
 func (s *session) environments() seedport.Environments { return s.engines().envs }
 
-// setup runs the App's Setup once and checks the App names its migrations.
+// setup runs the App's Setup once.
 func (s *session) setup() error {
 	if s.ready {
 		return nil
 	}
 	s.ready = true
 	if s.app.Setup != nil {
-		if err := s.app.Setup(s.app); err != nil {
-			return err
-		}
+		return s.app.Setup(s.app)
+	}
+	return nil
+}
+
+// requireMigrations runs setup and checks the App names its migrations, as every built-in command
+// but version needs.
+func (s *session) requireMigrations() error {
+	if err := s.setup(); err != nil {
+		return err
 	}
 	if !s.hasMigrations() {
 		return errors.New("keelcli: App.Migrations is required: set it, or Dirs, or Engines.Migrations")

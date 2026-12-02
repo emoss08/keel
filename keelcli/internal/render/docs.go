@@ -276,6 +276,40 @@ func SeedPlanTable(items []seedport.PlanItem, glyphs bool) Table {
 	return t
 }
 
+// SeedHistoryTable lists recorded seed runs, newest first.
+func SeedHistoryTable(es []seedport.HistoryEntry, glyphs bool) Table {
+	t := Table{Columns: append(glyphColumn(glyphs),
+		Column{Title: "STARTED", Min: 16},
+		Column{Title: "SEED", Min: 12, Flex: true},
+		Column{Title: "KIND", Drop: 4},
+		Column{Title: "OUTCOME"},
+		Column{Title: "TOOK", Right: true, Drop: 2},
+		Column{Title: "CHANGES", Drop: 1},
+		Column{Title: "TENANTS", Right: true, Drop: 5},
+		Column{Title: "REVISION", Drop: 6},
+		Column{Title: "ERROR", Min: 10, Flex: true, Drop: 3},
+	)}
+	for _, e := range es {
+		g := GlyphOK
+		if e.Outcome != "applied" {
+			g = GlyphFail
+		}
+		tenants := ""
+		if e.Tenants > 0 {
+			tenants = Count(int64(e.Tenants))
+		}
+		changes := Changes(e.Inserted, e.Updated, e.Deleted)
+		if changes == "" && e.Rows > 0 {
+			changes = Plural(int(e.Rows), "row", "rows")
+		}
+		t.Rows = append(t.Rows, append(glyphCell(glyphs, g),
+			C(Time(e.StartedAt), Normal), C(e.Name, Normal), C(e.Kind, Muted), C(e.Outcome, stateTone(g)),
+			C(Duration(e.Duration), Muted), C(changes, Muted), C(tenants, Muted), C(e.Revision, Faint),
+			C(OneLine(e.Error), Fail)))
+	}
+	return t
+}
+
 // SeedKind is a seed's kind, marked when it runs per tenant.
 func SeedKind(s seedport.Seed) string {
 	if s.PerTenant {

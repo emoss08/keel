@@ -8,5 +8,6 @@ func NewRunForTest(db *keel.DB, s *Seed) (*Run, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Run{DB: db, Seed: s, prep: gr.bySeed[s], values: &values{m: map[string]any{}}}, nil
+	return &Run{DB: db, Seed: s, prep: gr.bySeed[s], values: &values{m: map[string]any{}},
+		limit: defaultChangeLimit}, nil
 }

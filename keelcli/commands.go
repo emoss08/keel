@@ -32,7 +32,7 @@ func builtins(s *session) []builtin {
 		up = "migrate, then apply seeds: the deploy step"
 	}
 	out := []builtin{
-		{"up", "[-to version] [-dry-run] [-env name]", up, setupUp},
+		{"up", "[-to version] [-dry-run] [-env name] [-tenants apply|defer]", up, setupUp},
 		{"migrate up", "[-to version] [-dry-run]", "apply pending migrations", setupMigrateUp},
 		{"migrate plan", "[-to version]", "show what migrate up would do", setupMigratePlan},
 		{"migrate status", "", "list migrations with their state", setupMigrateStatus},
@@ -47,9 +47,10 @@ func builtins(s *session) []builtin {
 	}
 	if s.hasSeeds() {
 		out = append(out,
-			builtin{"seed apply", "[-force] [-dry-run] [names...]", "apply seeds that changed, or the named ones", setupSeedApply},
-			builtin{"seed plan", "[-force] [names...]", "show which seeds would run and why", setupSeedPlan},
+			builtin{"seed apply", "[-force] [-dry-run] [-tenants-only] [names...]", "apply seeds that changed, or the named ones", setupSeedApply},
+			builtin{"seed plan", "[-force] [-diff] [names...]", "show which seeds would run and why, or what they would change", setupSeedPlan},
 			builtin{"seed status", "", "list seeds with their state", setupSeedStatus},
+			builtin{"seed history", "[-limit n] [name]", "list recorded seed runs, newest first", setupSeedHistory},
 			builtin{"seed prune", "", "delete records of seeds no longer registered", setupSeedPrune},
 		)
 	}
@@ -87,7 +88,7 @@ func (s *session) route(ctx context.Context, args []string) error {
 	rest := root.Args()
 	if len(rest) == 0 {
 		if s.interactive() {
-			if err := s.setup(); err != nil {
+			if err := s.requireMigrations(); err != nil {
 				return err
 			}
 			return s.console(ctx)
@@ -98,13 +99,16 @@ func (s *session) route(ctx context.Context, args []string) error {
 	if rest[0] == "help" {
 		return s.helpFor(rest[1:])
 	}
-	for _, c := range s.app.Commands {
-		if c.Name == rest[0] {
-			if err := s.setup(); err != nil {
-				return err
-			}
-			return c.Run(ctx, &Env{App: s.app, Stdin: s.st.in, Stdout: s.st.out, Stderr: s.st.err, s: s}, rest[1:])
+	if c, args, ok := s.appCommand(rest); ok {
+		if err := s.setup(); err != nil {
+			return err
 		}
+		err := c.Run(ctx, &Env{App: s.app, Stdin: s.st.in, Stdout: s.st.out, Stderr: s.st.err, s: s}, args)
+		if errors.Is(err, errHelp) {
+			s.appCommandHelp(c)
+			return nil
+		}
+		return err
 	}
 	b, sub, err := s.lookup(rest)
 	if err != nil {
@@ -119,10 +123,38 @@ func (s *session) route(ctx context.Context, args []string) error {
 		}
 		return err
 	}
-	if err := s.setup(); err != nil {
+	ready := s.requireMigrations
+	if b.name == "version" {
+		ready = s.setup
+	}
+	if err := ready(); err != nil {
 		return err
 	}
 	return run(ctx, s, fs.Args())
+}
+
+// appCommand finds the application command args name, a two-word name before a one-word one, and
+// returns the arguments after its name.
+func (s *session) appCommand(args []string) (Command, []string, bool) {
+	if len(args) > 1 {
+		for _, c := range s.app.Commands {
+			if c.Name == args[0]+" "+args[1] {
+				return c, args[2:], true
+			}
+		}
+	}
+	for _, c := range s.app.Commands {
+		if c.Name == args[0] {
+			return c, args[1:], true
+		}
+	}
+	return Command{}, nil, false
+}
+
+// commandGroup is the first word of an application command's name.
+func commandGroup(c Command) string {
+	g, _, _ := strings.Cut(c.Name, " ")
+	return g
 }
 
 func (s *session) lookup(args []string) (builtin, []string, error) {
@@ -139,7 +171,8 @@ func (s *session) lookup(args []string) (builtin, []string, error) {
 			return b, args[1:], nil
 		}
 	}
-	if slices.ContainsFunc(all, func(b builtin) bool { return b.group() == args[0] }) {
+	if slices.ContainsFunc(all, func(b builtin) bool { return b.group() == args[0] }) ||
+		slices.ContainsFunc(s.app.Commands, func(c Command) bool { return commandGroup(c) == args[0] }) {
 		if len(args) > 1 && !strings.HasPrefix(args[1], "-") {
 			return builtin{}, nil, Usagef("keelcli: unknown command %q; run %s help %s", args[0]+" "+args[1], s.app.Name, args[0])
 		}
@@ -180,11 +213,9 @@ func (s *session) helpFor(args []string) error {
 		s.help(s.st.out)
 		return nil
 	}
-	for _, c := range s.app.Commands {
-		if c.Name == args[0] {
-			fmt.Fprintf(s.st.out, "Usage: %s %s %s\n\n%s\n", s.app.Name, c.Name, c.Usage, c.Summary)
-			return nil
-		}
+	if c, _, ok := s.appCommand(args); ok {
+		s.appCommandHelp(c)
+		return nil
 	}
 	b, _, err := s.lookup(args)
 	if err != nil {
@@ -196,12 +227,22 @@ func (s *session) helpFor(args []string) error {
 	return nil
 }
 
+// appCommandHelp prints an application command's usage and summary.
+func (s *session) appCommandHelp(c Command) {
+	fmt.Fprintf(s.st.out, "Usage: %s %s %s\n\n%s\n", s.app.Name, c.Name, c.Usage, c.Summary)
+}
+
 func (s *session) groupHelp(w io.Writer, group string) {
 	fmt.Fprintf(w, "Usage: %s %s <command>\n\nCommands:\n", s.app.Name, group)
 	t := render.Table{NoHeader: true, Indent: 2, Columns: []render.Column{{Title: "COMMAND"}, {Title: "SUMMARY"}}}
 	for _, b := range builtins(s) {
 		if b.group() == group {
 			t.Rows = append(t.Rows, []render.Cell{render.C(b.name+" "+b.args, render.Normal), render.C(b.summary, render.Normal)})
+		}
+	}
+	for _, c := range s.app.Commands {
+		if commandGroup(c) == group && c.Name != group {
+			t.Rows = append(t.Rows, []render.Cell{render.C(c.Name+" "+c.Usage, render.Normal), render.C(c.Summary, render.Normal)})
 		}
 	}
 	io.WriteString(w, t.String(render.Plain))

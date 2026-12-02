@@ -135,15 +135,27 @@ func newSampleSeeds() *seed.Registry {
 			if err != nil {
 				return err
 			}
-			for _, s := range rows {
-				n, err := keel.Exec(ctx, r.DB, `INSERT INTO states (code, name) VALUES ($1, $2)
-ON CONFLICT (code) DO UPDATE SET name = EXCLUDED.name`, s.Code, s.Name)
-				if err != nil {
+			codes, names := make([]string, len(rows)), make([]string, len(rows))
+			for i, s := range rows {
+				codes[i], names[i] = s.Code, s.Name
+			}
+			return keel.QueryRows(ctx, r.DB, func(row pgx.CollectableRow) error {
+				var code string
+				var inserted bool
+				if err := row.Scan(&code, &inserted); err != nil {
 					return err
 				}
-				r.Count(n)
-			}
-			return nil
+				if inserted {
+					r.Changed(1, 0, 0)
+					r.Change(seed.Change{Table: "states", Action: seed.ActionInsert, Key: "states/" + code})
+					return nil
+				}
+				r.Changed(0, 1, 0)
+				r.Change(seed.Change{Table: "states", Action: seed.ActionUpdate, Key: "states/" + code, Columns: []string{"name"}})
+				return nil
+			}, `INSERT INTO states (code, name) SELECT * FROM unnest($1::text[], $2::text[])
+ON CONFLICT (code) DO UPDATE SET name = EXCLUDED.name WHERE states.name IS DISTINCT FROM EXCLUDED.name
+RETURNING code, xmax = 0`, codes, names)
 		},
 	})
 	seeds.Add(seed.Seed{
@@ -156,7 +168,7 @@ ON CONFLICT (code) DO UPDATE SET name = EXCLUDED.name`, s.Code, s.Name)
 		Run: func(ctx context.Context, r *seed.Run) error {
 			n, err := keel.Exec(ctx, r.DB, `INSERT INTO tenant_settings (tenant_id, key, value) VALUES ($1, 'home_state', 'CA')
 ON CONFLICT (tenant_id, key) DO NOTHING`, r.Tenant.Key)
-			r.Count(n)
+			r.Changed(n, 0, 0)
 			return err
 		},
 	})

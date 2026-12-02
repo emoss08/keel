@@ -154,9 +154,10 @@ func portMigration(m *migrate.Migration) *migrateport.Migration {
 // seedEvents translates seed's events into seedport's.
 //
 // seed reports its plan as one Planned event once it holds the lock; the port wants one per seed,
-// numbered from 1. seed counts Index from 0, reports a tenant's own rows on TenantEnd and counts a
-// failed tenant as done, and leaves RunEnd.Total unset; the port counts from 1, reports the seed's
-// rows so far and the tenants applied, and reports RunEnd.Total as the seeds applied. seed's
+// numbered from 1. seed counts Index from 0, reports a tenant's (or a batch's) own counts on
+// TenantEnd and counts a failed tenant as done, and leaves RunEnd.Total unset; the port counts from
+// 1, reports the seed's counts so far and the tenants applied, and reports RunEnd.Total as the seeds
+// applied. seed's
 // LockAcquired carries the time spent taking the lock; the port's is zero when the lock was free.
 // seed calls the observer from several goroutines when seeds run in parallel.
 type seedEvents struct {
@@ -165,13 +166,18 @@ type seedEvents struct {
 	mu      sync.Mutex
 	waited  bool
 	applied int
-	rows    map[*seed.Seed]int64
-	done    map[*seed.Seed]int
+	counts  map[*seed.Seed]*seedCounts
+}
+
+// seedCounts are a per-tenant seed's counts so far.
+type seedCounts struct {
+	rows, inserted, updated, deleted int64
+	done                             int
 }
 
 // newSeedEvents translates for observe.
 func newSeedEvents(observe seedport.Observer) *seedEvents {
-	return &seedEvents{observe: observe, rows: map[*seed.Seed]int64{}, done: map[*seed.Seed]int{}}
+	return &seedEvents{observe: observe, counts: map[*seed.Seed]*seedCounts{}}
 }
 
 // event translates one seed event.
@@ -202,6 +208,7 @@ func (t *seedEvents) event(e seed.Event) {
 		}
 		out := t.step(seedport.SeedEnd, e)
 		out.Tenants, out.Rows, out.Duration, out.Err = e.Tenants, e.Rows, e.Duration, e.Err
+		out.Inserted, out.Updated, out.Deleted = e.Inserted, e.Updated, e.Deleted
 		t.observe(out)
 	case seed.RunEnd:
 		t.observe(seedport.Event{Kind: seedport.RunEnd, Total: t.applied, Duration: e.Duration, Err: e.Err})
@@ -225,17 +232,27 @@ func (t *seedEvents) step(kind seedport.EventKind, e seed.Event) seedport.Event 
 	return seedport.Event{Kind: kind, Seed: &s, Reason: reason(e.Reason, nil), Index: e.Index + 1, Total: e.Total}
 }
 
-// tenant reports a tenant with the seed's rows and tenants applied so far.
+// tenant reports a tenant, or a batch of tenants, with the seed's counts and tenants applied so
+// far.
 func (t *seedEvents) tenant(e seed.Event) {
+	c := t.counts[e.Seed]
+	if c == nil {
+		c = &seedCounts{}
+		t.counts[e.Seed] = c
+	}
 	kind := seedport.TenantStart
 	if e.Kind == seed.TenantEnd {
 		kind = seedport.TenantEnd
 		if e.Err == nil {
-			t.rows[e.Seed] += e.Rows
-			t.done[e.Seed]++
+			c.rows += e.Rows
+			c.inserted += e.Inserted
+			c.updated += e.Updated
+			c.deleted += e.Deleted
+			c.done += max(e.Batch, 1)
 		}
 	}
 	out := t.step(kind, e)
-	out.Tenant, out.Tenants, out.TenantsDone, out.Rows, out.Err = e.Tenant, e.Tenants, t.done[e.Seed], t.rows[e.Seed], e.Err
+	out.Tenant, out.Tenants, out.TenantsDone, out.Err = e.Tenant, e.Tenants, c.done, e.Err
+	out.Rows, out.Inserted, out.Updated, out.Deleted = c.rows, c.inserted, c.updated, c.deleted
 	t.observe(out)
 }

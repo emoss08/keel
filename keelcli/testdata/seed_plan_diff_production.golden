@@ -1,0 +1,2 @@
+--- stderr ---
+keelcli: fake: fixtures refused on a production database: test_organizations, workers, shipments

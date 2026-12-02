@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/emoss08/keel"
@@ -38,6 +39,33 @@ var ddl = []string{
     key text PRIMARY KEY,
     value text NOT NULL
 )`,
+	`CREATE TABLE IF NOT EXISTS keel_seed_runs (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    run_id text NOT NULL,
+    name text NOT NULL,
+    kind text NOT NULL,
+    tenant_count integer NOT NULL DEFAULT 0,
+    fingerprint text NOT NULL,
+    environment text NOT NULL DEFAULT '',
+    revision text NOT NULL DEFAULT '',
+    version text NOT NULL DEFAULT '',
+    started_at timestamptz NOT NULL,
+    duration_ms bigint NOT NULL,
+    rows bigint NOT NULL DEFAULT 0,
+    inserted bigint NOT NULL DEFAULT 0,
+    updated bigint NOT NULL DEFAULT 0,
+    deleted bigint NOT NULL DEFAULT 0,
+    outcome text NOT NULL CHECK (outcome IN ('applied', 'failed')),
+    error text NOT NULL DEFAULT ''
+)`,
+	`CREATE INDEX IF NOT EXISTS keel_seed_runs_name_idx ON keel_seed_runs (name, started_at DESC)`,
+	`CREATE TABLE IF NOT EXISTS keel_seed_rows (
+    seed text NOT NULL,
+    tbl text NOT NULL,
+    tenant text NOT NULL,
+    pk jsonb NOT NULL,
+    PRIMARY KEY (seed, tbl, tenant, pk)
+)`,
 }
 
 const (
@@ -49,25 +77,40 @@ const (
     ON CONFLICT (name) DO UPDATE SET kind = EXCLUDED.kind, fingerprint = EXCLUDED.fingerprint,
         inputs = EXCLUDED.inputs, version = EXCLUDED.version, code = EXCLUDED.code,
         applied_at = EXCLUDED.applied_at, duration_ms = EXCLUDED.duration_ms, rows = EXCLUDED.rows`
-	upsertTenant = `INSERT INTO keel_seed_tenants (name, tenant, fingerprint, applied_at) VALUES ($1, $2, $3, now())
+	upsertTenants = `INSERT INTO keel_seed_tenants (name, tenant, fingerprint, applied_at)
+    SELECT $1, t, $3, now() FROM unnest($2::text[]) AS t
     ON CONFLICT (name, tenant) DO UPDATE SET fingerprint = EXCLUDED.fingerprint, applied_at = EXCLUDED.applied_at`
+	insertRun = `INSERT INTO keel_seed_runs (run_id, name, kind, tenant_count, fingerprint, environment, revision,
+    version, started_at, duration_ms, rows, inserted, updated, deleted, outcome, error)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`
 	selectTables = `SELECT to_regclass('keel_seeds') IS NOT NULL, to_regclass('keel_seed_tenants') IS NOT NULL,
-    to_regclass('keel_meta') IS NOT NULL`
+    to_regclass('keel_meta') IS NOT NULL, to_regclass('keel_seed_runs') IS NOT NULL,
+    to_regclass('keel_seed_rows') IS NOT NULL`
 	selectSeeds = `SELECT name, kind, fingerprint, inputs::text, version, code, applied_at, duration_ms, rows
-    FROM keel_seeds`
-	selectTenantCounts = `SELECT name, fingerprint, count(*) FROM keel_seed_tenants GROUP BY name, fingerprint`
-	selectDoneTenants  = `SELECT tenant FROM keel_seed_tenants WHERE name = $1 AND fingerprint = $2`
-	selectEnv          = `SELECT value FROM keel_meta WHERE key = $1`
-	deleteSeeds        = `DELETE FROM keel_seeds WHERE name = ANY($1::text[])`
-	deleteSeedTenants  = `DELETE FROM keel_seed_tenants WHERE name = ANY($1::text[])`
+    FROM keel_seeds ORDER BY name`
+	selectTenantCounts = `SELECT name, fingerprint, count(*) FROM keel_seed_tenants GROUP BY name, fingerprint
+    ORDER BY name, fingerprint`
+	selectDoneTenants = `SELECT tenant FROM keel_seed_tenants WHERE name = $1 AND fingerprint = $2`
+	selectEnv         = `SELECT value FROM keel_meta WHERE key = $1`
+	deleteSeeds       = `DELETE FROM keel_seeds WHERE name = ANY($1::text[])`
+	deleteSeedTenants = `DELETE FROM keel_seed_tenants WHERE name = ANY($1::text[])`
+	deleteSeedRows    = `DELETE FROM keel_seed_rows WHERE seed = ANY($1::text[])`
 )
 
 // createTables creates the bookkeeping tables in the transaction on ctx, or in one statement each.
 // Callers hold the seed lock, so concurrent creation cannot race.
 func createTables(ctx context.Context, db *keel.DB) error {
+	if err := runDDL(ctx, db); err != nil {
+		return fmt.Errorf("seed: %w", err)
+	}
+	return nil
+}
+
+// runDDL runs the bookkeeping DDL, for a caller that names the seed in the error itself.
+func runDDL(ctx context.Context, db *keel.DB) error {
 	for _, q := range ddl {
 		if _, err := keel.Exec(ctx, db, q); err != nil {
-			return fmt.Errorf("seed: create bookkeeping tables: %w", err)
+			return fmt.Errorf("create bookkeeping tables: %w", err)
 		}
 	}
 	return nil
@@ -107,14 +150,14 @@ type state struct {
 // loadState reads the bookkeeping tables. Tables that do not exist yet read as empty.
 func loadState(ctx context.Context, q querier) (*state, error) {
 	st := &state{seeds: map[string]*stored{}, tenants: map[tenantKey]int{}}
-	var seeds, tenants, meta bool
+	var seeds, tenants, meta, runs, owned bool
 	err := queryRows(ctx, q, selectTables, nil, func(rows pgx.Rows) error {
-		return rows.Scan(&seeds, &tenants, &meta)
+		return rows.Scan(&seeds, &tenants, &meta, &runs, &owned)
 	})
 	if err != nil {
 		return nil, err
 	}
-	st.ready = seeds && tenants && meta
+	st.ready = seeds && tenants && meta && runs && owned
 	if seeds {
 		if err := queryRows(ctx, q, selectSeeds, nil, st.scanSeed); err != nil {
 			return nil, err
@@ -212,10 +255,43 @@ func writeSeed(ctx context.Context, db *keel.DB, p *prepared, d time.Duration, r
 	return nil
 }
 
-// writeTenant records a tenant of a PerTenant seed as applied, in the transaction on ctx.
-func writeTenant(ctx context.Context, db *keel.DB, p *prepared, tenant string) error {
-	if _, err := keel.Exec(ctx, db, upsertTenant, p.seed.Name, tenant, p.fingerprint); err != nil {
-		return fmt.Errorf("record the tenant's run: %w", err)
+// writeTenants records tenants of a PerTenant seed as applied, in the transaction on ctx.
+func writeTenants(ctx context.Context, db *keel.DB, p *prepared, tenants []string) error {
+	if _, err := keel.Exec(ctx, db, upsertTenants, p.seed.Name, tenants, p.fingerprint); err != nil {
+		return fmt.Errorf("record the tenants' run: %w", err)
+	}
+	return nil
+}
+
+// maxErrorText bounds the error text kept in keel_seed_runs; a panic's stack can be long.
+const maxErrorText = 16 << 10
+
+// runRecord is one row of keel_seed_runs.
+type runRecord struct {
+	runID   string
+	p       *prepared
+	env     Env
+	opts    *Options
+	tenants int
+	start   time.Time
+	t       tally
+	err     error
+}
+
+// writeRun records one run of a seed in keel_seed_runs, in the transaction on ctx.
+func writeRun(ctx context.Context, db *keel.DB, rec runRecord) error {
+	outcome, msg := OutcomeApplied, ""
+	if rec.err != nil {
+		outcome, msg = OutcomeFailed, rec.err.Error()
+		if len(msg) > maxErrorText {
+			msg = strings.ToValidUTF8(msg[:maxErrorText], "") + "…"
+		}
+	}
+	_, err := keel.Exec(ctx, db, insertRun, rec.runID, rec.p.seed.Name, rec.p.seed.Kind.String(), rec.tenants,
+		rec.p.fingerprint, string(rec.env), rec.opts.Revision, rec.opts.Version, rec.start,
+		time.Since(rec.start).Milliseconds(), rec.t.rows, rec.t.inserted, rec.t.updated, rec.t.deleted, outcome, msg)
+	if err != nil {
+		return fmt.Errorf("record the run in keel_seed_runs: %w", err)
 	}
 	return nil
 }

@@ -54,7 +54,7 @@ func TestFingerprintComponents(t *testing.T) {
 			return upsertPlants("data/b.yaml")(ctx, r)
 		}})
 	version := g.Add(seed.Seed{Name: "version", Kind: seed.Reference, Version: "1", Run: c.run("version")})
-	g.Add(seed.Seed{Name: "code", Kind: seed.Reference, Fingerprint: func() string { return code },
+	g.Add(seed.Seed{Name: "code", Kind: seed.Reference, Fingerprint: func() (string, error) { return code, nil },
 		Run: c.run("code")})
 	g.Add(seed.Seed{Name: "steady", Kind: seed.Reference, Run: c.run("steady")})
 
@@ -748,8 +748,9 @@ func TestStatusAndPrune(t *testing.T) {
 	eq(t, strings.Join(got["ref"].Changed, ","), "data/plants.yaml")
 	eq(t, got["ref"].Rows, int64(1))
 	eq(t, got["ref"].AppliedAt.IsZero(), false)
-	eq(t, got["fix"].State, seed.Applied)
+	eq(t, got["fix"].State, seed.Drifted)
 	eq(t, got["fix"].Reason, seed.FixtureApplied)
+	eq(t, got["fix"].Detail, `fixtures run once; changed since applied: version "" → "2"`)
 	eq(t, got["per"].State, seed.Applied)
 	eq(t, got["per"].Tenants, 2)
 	eq(t, got["pending"].State, seed.Pending)

@@ -90,15 +90,20 @@ type App struct {
 	// migrations and the After statements.
 	Migrate migrate.Options
 	// Dirs are the migration sources' directories on disk, named as the sources: migrate create
-	// writes into the first, or the one -source names, and migrate squash rewrites them.
+	// writes into the one -source names, else CreateSource, else the only one, and migrate squash
+	// rewrites them.
 	Dirs []migrate.Dir
+	// CreateSource is the source migrate create writes into without -source. When it is empty and
+	// Dirs has several sources, migrate create refuses to guess and asks for -source.
+	CreateSource string
 	// Stamp is the path of the schema version file migrate stamp writes; default
 	// schema/version_gen.go. Its package is the one the directory's Go files declare, or the
 	// directory's name.
 	Stamp string
 	// Dump is the pg_dump command migrate squash runs, default pg_dump. "{dsn}" and "{db}" name the
 	// scratch database, so a server in a container dumps with its own pg_dump:
-	// docker exec <container> pg_dump -U <user> -d {db}.
+	// docker exec <container> pg_dump -U <user> -d {db}. {dsn} carries no password: the command
+	// gets it as PGPASSWORD (docker exec -e PGPASSWORD forwards it).
 	Dump []string
 	// Lint are the application's lint rules, run after the built-in ones.
 	Lint []migrate.LintRule
@@ -112,6 +117,14 @@ type App struct {
 	System func(ctx context.Context) context.Context
 	// Parallel bounds the seed transactions in flight; default 1.
 	Parallel int
+	// Environment is the environment up marks the database with: an unmarked database is marked
+	// with it, and one marked otherwise is refused before anything runs. up -env may only repeat
+	// it: another value is a usage error; empty marks nothing. Production also makes destructive
+	// commands treat the database as production whatever its mark says.
+	Environment seed.Env
+	// Revision is the repository revision the seeds come from, recorded with every seed run
+	// beside Version; empty when unknown.
+	Revision string
 
 	// Extensions are the extensions doctor requires.
 	Extensions []string
@@ -139,7 +152,10 @@ type Engines struct {
 }
 
 // Command is an application command. Run parses its own arguments, typically with Env.FlagSet and
-// Env.Parse so the global flags work after the command name too.
+// Env.Parse so the global flags work after the command name too. A Name of two words, such as
+// "seed check", adds the command to the group the first word names. Application commands run
+// without migrations: an App whose commands need none may leave Migrations, Dirs and
+// Engines.Migrations unset.
 type Command struct {
 	Name    string
 	Usage   string
@@ -168,6 +184,22 @@ func (e *Env) FlagSet(name string) *flag.FlagSet { return e.s.flagSet(name) }
 
 // Parse parses args, mapping -h to help and bad flags to a usage error.
 func (e *Env) Parse(fs *flag.FlagSet, args []string) error { return e.s.parse(fs, args) }
+
+// Run runs one command line of app on this command's streams with its output flags (-json,
+// -plain, -no-color), and returns its exit code; the command reports its own errors on Stderr.
+// A command that checks several things runs keelcli's own commands this way.
+func (e *Env) Run(ctx context.Context, app App, args ...string) int {
+	g := e.s.g
+	for _, f := range []struct {
+		on   bool
+		name string
+	}{{g.json, "-json"}, {g.plain, "-plain"}, {g.noColor, "-no-color"}} {
+		if f.on {
+			args = append(args, f.name)
+		}
+	}
+	return app.Run(ctx, args, e.Stdin, e.Stdout, e.Stderr)
+}
 
 // DB returns the application's database, opened on first use and closed when the command
 // returns.
@@ -219,13 +251,15 @@ func (a App) run(ctx context.Context, args []string, st streams) int {
 	s.close()
 	var r reported
 	if err != nil && !errors.As(err, &r) {
-		fmt.Fprintln(st.err, message(err))
+		fmt.Fprintln(st.err, message(a.Name, err))
 	}
 	return exitCode(err)
 }
 
-func message(err error) string {
-	if msg := err.Error(); strings.HasPrefix(msg, "keelcli:") {
+// message is err as the command line prints it: prefixed with keelcli: unless it already names
+// keelcli or the application.
+func message(name string, err error) string {
+	if msg := err.Error(); strings.HasPrefix(msg, "keelcli:") || name != "" && strings.HasPrefix(msg, name+":") {
 		return msg
 	}
 	return "keelcli: " + err.Error()

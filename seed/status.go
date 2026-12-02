@@ -21,6 +21,9 @@ const (
 	Changed
 	// Removed: the database records the seed, but it is no longer registered. Prune deletes it.
 	Removed
+	// Drifted: the fixture or once seed was applied, and its fingerprint changed since. It does not
+	// run again; Status.Changed and Detail say what changed. Reset reapplies a fixture.
+	Drifted
 )
 
 // String returns the state in lower case.
@@ -34,6 +37,8 @@ func (s State) String() string {
 		return "changed"
 	case Removed:
 		return "removed"
+	case Drifted:
+		return "drifted"
 	}
 	return "unknown"
 }
@@ -49,8 +54,8 @@ type Status struct {
 	Kind Kind
 	// State is the seed's state.
 	State State
-	// Reason is New for a pending seed, the change for a changed one, and UpToDate or
-	// FixtureApplied for an applied one.
+	// Reason is New for a pending seed, the change for a changed one, and UpToDate,
+	// FixtureApplied or OnceApplied for an applied or drifted one.
 	Reason Reason
 	// Changed lists the input paths added, removed or edited since the seed was applied.
 	Changed []string
@@ -100,8 +105,11 @@ func statusOf(it PlanItem, s *stored) Status {
 	switch it.Reason {
 	case New:
 		out.State = Pending
-	case UpToDate, FixtureApplied:
+	case UpToDate, FixtureApplied, OnceApplied:
 		out.State = Applied
+		if it.Drifted {
+			out.State = Drifted
+		}
 	default:
 		out.State = Changed
 	}
@@ -123,16 +131,20 @@ func removedStatus(st *state, name string) Status {
 		return out
 	}
 	out.Kind = Reference
-	if s.kind == Fixture.String() {
+	switch s.kind {
+	case Fixture.String():
 		out.Kind = Fixture
+	case Once.String():
+		out.Kind = Once
 	}
 	out.AppliedAt, out.Duration, out.Rows = s.appliedAt, s.duration, s.rows
 	out.Tenants = st.tenants[tenantKey{name, s.fingerprint}]
 	return out
 }
 
-// Prune deletes the bookkeeping of seeds the database records that are no longer registered, and
-// returns their names. It waits for a running Apply to finish.
+// Prune deletes the bookkeeping of seeds the database records that are no longer registered (their
+// keel_seeds, keel_seed_tenants and keel_seed_rows rows; their history stays), and returns their
+// names. It waits for a running Apply to finish.
 func (g *Registry) Prune(ctx context.Context, db *keel.DB) ([]string, error) {
 	names := map[string]bool{}
 	for _, s := range g.list() {
@@ -160,6 +172,9 @@ func (g *Registry) Prune(ctx context.Context, db *keel.DB) ([]string, error) {
 			return nil
 		}
 		if _, err := keel.Exec(ctx, db, deleteSeedTenants, pruned); err != nil {
+			return err
+		}
+		if _, err := keel.Exec(ctx, db, deleteSeedRows, pruned); err != nil {
 			return err
 		}
 		_, err = keel.Exec(ctx, db, deleteSeeds, pruned)

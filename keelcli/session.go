@@ -20,6 +20,8 @@ import (
 	"github.com/emoss08/keel/keelcli/internal/term"
 	"github.com/emoss08/keel/keelcli/internal/ui/prompt"
 	"github.com/emoss08/keel/keelcli/internal/ui/theme"
+	"github.com/emoss08/keel/keelcli/seedport"
+	"github.com/emoss08/keel/seed"
 )
 
 type globals struct {
@@ -202,8 +204,15 @@ func (s *session) say(tone render.Tone, format string, args ...any) error {
 	return err
 }
 
+// target reads the database an action would change. A database App.Environment declares
+// production is production whatever its mark says, so a destructive command is refused on it
+// before its first up has marked it, or after up -env marked it otherwise.
 func (s *session) target(ctx context.Context) (guard.Target, error) {
-	return guard.Read(ctx, guard.Sources{Facts: s.facts(), Seeds: s.environments()})
+	t, err := guard.Read(ctx, guard.Sources{Facts: s.facts(), Seeds: s.environments()})
+	if err == nil && s.app.Environment == seed.Production {
+		t.Environment = seedport.Production
+	}
+	return t, err
 }
 
 func (s *session) confirm(ctx context.Context, a guard.Action) error {

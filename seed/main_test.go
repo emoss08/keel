@@ -187,14 +187,14 @@ func tenantContext(ctx context.Context, key string) context.Context {
 	return context.WithValue(ctx, tenantCtxKey{}, tenantScope{ids.ID("org_" + key), ids.ID("bu_" + key)})
 }
 
-// tenantList returns an Options.Tenants function listing the tenants named by keys.
+// tenantList returns an Options.Tenants function listing the tenants named by keys, each with its
+// scope (tenantContext) and its tenant column values.
 func tenantList(keys ...string) func(context.Context, *keel.DB) iter.Seq2[seed.Tenant, error] {
 	return func(context.Context, *keel.DB) iter.Seq2[seed.Tenant, error] {
 		return func(yield func(seed.Tenant, error) bool) {
 			for _, k := range keys {
-				t := seed.Tenant{Key: k, Name: strings.ToUpper(k), Context: func(ctx context.Context) context.Context {
-					return tenantContext(ctx, k)
-				}}
+				t := seed.Tenant{Key: k, Name: strings.ToUpper(k), Values: []string{"org_" + k, "bu_" + k},
+					Context: func(ctx context.Context) context.Context { return tenantContext(ctx, k) }}
 				if !yield(t, nil) {
 					return
 				}

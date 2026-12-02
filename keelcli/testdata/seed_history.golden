@@ -1,0 +1,8 @@
+STARTED           SEED                           KIND       OUTCOME   TOOK  CHANGES         TENANTS  REVISION  ERROR
+2026-10-26 07:30  backfill_rate_currency         once       applied  900ms  +0 ~1,840 -0             4f1c2ab
+2026-10-26 07:30  system_agent_definitions       reference  applied   40ms  +9 ~0 -0                 4f1c2ab
+2026-10-26 07:30  document_template_starters     reference  applied  450ms  +12 ~0 -0                4f1c2ab
+2026-10-26 07:30  organization_role_permissions  reference  applied     7s  +211,000 ~0 -0    9,000  4f1c2ab
+2026-10-26 07:30  ifta_jurisdictions             reference  applied   60ms  +68 ~0 -0                4f1c2ab
+2026-10-26 07:30  hazmat_references              reference  applied   1.4s  +3,104 ~0 -0             4f1c2ab
+2026-10-26 07:30  us_states                      reference  applied   80ms  +56 ~0 -0                4f1c2ab

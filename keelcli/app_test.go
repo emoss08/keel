@@ -16,6 +16,8 @@ import (
 
 	"github.com/emoss08/keel/keelcli/fake"
 	"github.com/emoss08/keel/keelcli/seedport"
+	"github.com/emoss08/keel/migrate"
+	"github.com/emoss08/keel/seed"
 )
 
 var update = flag.Bool("update", false, "rewrite golden files")
@@ -128,6 +130,15 @@ func TestGoldenPlain(t *testing.T) {
 		{"seed_status", fake.Options{}, []string{"seed", "status"}, ExitOK},
 		{"seed_plan", fake.Options{}, []string{"seed", "plan", "organization_role_permissions"}, ExitOK},
 		{"seed_plan_production", fake.Options{Environment: seedport.Production}, []string{"seed", "plan"}, ExitOK},
+		{"seed_plan_diff", fake.Options{Tenants: 20}, []string{"seed", "plan", "-diff"}, ExitOK},
+		{"seed_plan_diff_production", fake.Options{Environment: seedport.Production}, []string{"seed", "plan", "-diff"}, ExitFailure},
+		{"seed_plan_diff_nothing", fake.Options{}, []string{"seed", "plan", "-diff", "us_states"}, ExitOK},
+		{"seed_status_drift", fake.Options{Drift: true}, []string{"seed", "status"}, ExitOK},
+		{"seed_history", fake.Options{}, []string{"seed", "history"}, ExitOK},
+		{"seed_history_one", fake.Options{}, []string{"seed", "history", "-limit", "1", "us_states"}, ExitOK},
+		{"seed_history_none", fake.Options{}, []string{"seed", "history", "unknown"}, ExitOK},
+		{"up_tenants_defer", fake.Options{NoLockWait: true}, []string{"up", "-tenants", "defer"}, ExitOK},
+		{"up_tenants_defer_dry_run", fake.Options{}, []string{"up", "-tenants=defer", "-dry-run"}, ExitOK},
 		{"template", fake.Options{}, []string{"template"}, ExitOK},
 		{"doctor", fake.Options{}, []string{"doctor"}, ExitOK},
 		{"version", fake.Options{}, []string{"version"}, ExitOK},
@@ -161,6 +172,9 @@ func TestGoldenJSON(t *testing.T) {
 		{"json_migrate_plan", fake.Options{}, []string{"-json", "migrate", "plan"}, ExitOK},
 		{"json_up", fake.Options{Tenants: 20}, []string{"up", "-json"}, ExitOK},
 		{"json_seed_status", fake.Options{}, []string{"seed", "status", "-json"}, ExitOK},
+		{"json_seed_status_drift", fake.Options{Drift: true}, []string{"seed", "status", "-json"}, ExitOK},
+		{"json_seed_plan_diff", fake.Options{Tenants: 20}, []string{"seed", "plan", "-diff", "-json"}, ExitOK},
+		{"json_seed_history", fake.Options{}, []string{"seed", "history", "-json", "-limit", "3"}, ExitOK},
 		{"json_lint", fake.Options{}, []string{"migrate", "lint", "-json"}, ExitProblems},
 		{"json_doctor", fake.Options{}, []string{"doctor", "-json"}, ExitOK},
 		{"json_templates", fake.Options{}, []string{"template", "-json"}, ExitOK},
@@ -204,6 +218,10 @@ func TestExitCodes(t *testing.T) {
 		{"help flag", fake.Options{}, []string{"-h"}, ExitOK, ""},
 		{"command help flag", fake.Options{}, []string{"seed", "apply", "-h"}, ExitOK, ""},
 		{"env conflict", fake.Options{}, []string{"up", "-env", "production"}, ExitFailure, "marked development, not production"},
+		{"bad tenants mode", fake.Options{}, []string{"up", "-tenants", "later"}, ExitUsage, `-tenants is apply or defer, not "later"`},
+		{"history of two seeds", fake.Options{}, []string{"seed", "history", "a", "b"}, ExitUsage, "at most one seed name"},
+		{"history limit", fake.Options{}, []string{"seed", "history", "-limit", "0"}, ExitUsage, "-limit must be at least 1"},
+		{"diff refused on production", fake.Options{Environment: seedport.Production}, []string{"seed", "plan", "-diff"}, ExitFailure, "fixtures refused on a production database"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -295,11 +313,63 @@ func TestEnvironmentMark(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := h.run(t, "up", "-env", "staging", "-dry-run")
-	if r.code != ExitOK || !strings.Contains(r.stdout, "Marked the database as staging.") {
+	if r.code != ExitOK || !strings.Contains(r.stdout, "Would mark the database as staging.") {
 		t.Fatalf("exit %d\n%s%s", r.code, r.stdout, r.stderr)
 	}
-	if r := h.run(t, "up", "-env", "staging", "-dry-run"); r.code != ExitOK || strings.Contains(r.stdout, "Marked") {
+	if env, err := h.engine.Seeds().Environment(context.Background()); err != nil || env != "" {
+		t.Fatalf("a dry run marked the database %q: %v", env, err)
+	}
+	h.app.Environment = seed.Staging
+	if r := h.run(t, "up"); r.code != ExitOK || !strings.Contains(r.stdout, "Marked the database as staging.") {
+		t.Fatalf("App.Environment: exit %d\n%s%s", r.code, r.stdout, r.stderr)
+	}
+	if r := h.run(t, "up"); r.code != ExitOK || strings.Contains(r.stdout, "Marked") {
 		t.Fatalf("second mark: exit %d\n%s", r.code, r.stdout)
+	}
+	if r := h.run(t, "up", "-dry-run", "-env", "staging"); r.code != ExitOK {
+		t.Fatalf("-env agreeing with App.Environment: exit %d\n%s%s", r.code, r.stdout, r.stderr)
+	}
+}
+
+func TestEnvironmentOverrideRefused(t *testing.T) {
+	h := newHarness(fake.Options{})
+	if err := h.engine.Seeds().MarkEnvironment(context.Background(), ""); err != nil {
+		t.Fatal(err)
+	}
+	h.app.Environment = seed.Production
+	for _, args := range [][]string{{"up", "-env", "development"}, {"up", "-dry-run", "-env", "staging"}} {
+		r := h.run(t, args...)
+		if r.code != ExitUsage || !strings.Contains(r.stderr, "production") || !strings.Contains(r.stderr, args[len(args)-1]) {
+			t.Fatalf("%v: exit %d\n%s%s", args, r.code, r.stdout, r.stderr)
+		}
+	}
+	if env, err := h.engine.Seeds().Environment(context.Background()); err != nil || env != "" {
+		t.Fatalf("a refused -env marked the database %q: %v", env, err)
+	}
+}
+
+func TestDeferredTenantsDrain(t *testing.T) {
+	h := newHarness(fake.Options{Tenants: 20, NoLockWait: true})
+	r := h.run(t, "up", "-tenants", "defer")
+	if r.code != ExitOK || !strings.Contains(r.stdout, "organization_role_permissions skips: deferred") {
+		t.Fatalf("up: exit %d\n%s%s", r.code, r.stdout, r.stderr)
+	}
+	r = h.run(t, "seed", "apply", "-tenants-only", "-dry-run")
+	if r.code != ExitOK || !strings.Contains(r.stdout, "organization_role_permissions  reference · tenants  yes   code changed") ||
+		!strings.Contains(r.stdout, "1 seed runs.") {
+		t.Fatalf("dry run: exit %d\n%s%s", r.code, r.stdout, r.stderr)
+	}
+	r = h.run(t, "seed", "apply", "-tenants-only")
+	want := "seed    [1/1] organization_role_permissions  480 rows (+40 ~20 -0) in 7s\nseed    done: 1 seed applied"
+	if r.code != ExitOK || !strings.Contains(r.stdout, want) {
+		t.Fatalf("drain: exit %d\n%s%s", r.code, r.stdout, r.stderr)
+	}
+	r = h.run(t, "seed", "history", "-limit", "1")
+	if !strings.Contains(r.stdout, "organization_role_permissions  reference  applied    7s  +40 ~20 -0       20") {
+		t.Fatalf("history:\n%s", r.stdout)
+	}
+	if r := h.run(t, "seed", "plan"); !strings.Contains(r.stdout, "\n0 seeds run.") {
+		t.Fatalf("plan after the drain:\n%s", r.stdout)
 	}
 }
 
@@ -333,6 +403,32 @@ func TestApplicationCommand(t *testing.T) {
 	if r := h.run(t, "help"); !strings.Contains(r.stdout, "volume") {
 		t.Fatalf("help lacks the command:\n%s", r.stdout)
 	}
+	if r := h.run(t, "volume", "-h"); r.code != ExitOK || r.stdout != "Usage: trenova-db volume [-orgs n]\n\nseed volume data\n" {
+		t.Fatalf("volume -h: exit %d %q %s", r.code, r.stdout, r.stderr)
+	}
+	h.app.Commands = append(h.app.Commands, Command{
+		Name: "seed check", Usage: "[-strict]", Summary: "check seed files",
+		Run: func(_ context.Context, env *Env, args []string) error {
+			got = append(got, "check:"+strings.Join(args, ","))
+			return nil
+		},
+	})
+	if r := h.run(t, "seed", "check", "a"); r.code != ExitOK || got[len(got)-1] != "check:a" {
+		t.Fatalf("seed check: exit %d %v %s", r.code, got, r.stderr)
+	}
+	if r := h.run(t, "help", "seed", "check"); !strings.Contains(r.stdout, "Usage: trenova-db seed check [-strict]") {
+		t.Fatalf("help seed check:\n%s", r.stdout)
+	}
+	if r := h.run(t, "seed"); r.code != ExitUsage || !strings.Contains(r.stderr, "seed check [-strict]") || !strings.Contains(r.stderr, "seed apply") {
+		t.Fatalf("seed group help: exit %d\n%s", r.code, r.stderr)
+	}
+	h.app.Engines.Seeds = nil
+	if r := h.run(t, "seed", "check"); r.code != ExitOK {
+		t.Fatalf("seed check without seeds: exit %d %s", r.code, r.stderr)
+	}
+	if r := h.run(t, "seed", "nope"); r.code != ExitUsage || !strings.Contains(r.stderr, `unknown command "seed nope"`) {
+		t.Fatalf("seed nope without seeds: exit %d %s", r.code, r.stderr)
+	}
 	h.app.Commands = append(h.app.Commands, Command{Name: "doctor"})
 	if r := h.run(t, "version"); r.code != ExitFailure || !strings.Contains(r.stderr, "reuses a built-in name") {
 		t.Fatalf("exit %d: %s", r.code, r.stderr)
@@ -356,8 +452,11 @@ func TestWithoutSeedsOrFacts(t *testing.T) {
 		t.Fatalf("-env without seeds: exit %d", r.code)
 	}
 	h.app.Engines.Migrations = nil
-	if r := h.run(t, "version"); r.code != ExitFailure {
-		t.Fatalf("no migrations: exit %d", r.code)
+	if r := h.run(t, "migrate", "status"); r.code != ExitFailure || !strings.Contains(r.stderr, "App.Migrations is required") {
+		t.Fatalf("no migrations: exit %d %s", r.code, r.stderr)
+	}
+	if r := h.run(t, "version"); r.code != ExitOK {
+		t.Fatalf("version needs no migrations: exit %d %s", r.code, r.stderr)
 	}
 }
 
@@ -471,5 +570,56 @@ func TestNoColor(t *testing.T) {
 	})
 	if code != ExitOK || strings.Contains(out.String(), "\x1b[3") || !strings.Contains(out.String(), "✓") {
 		t.Fatalf("exit %d\n%q", code, out.String())
+	}
+}
+
+func TestCreateSource(t *testing.T) {
+	core, billing := t.TempDir(), t.TempDir()
+	app := App{Name: "keel", Dirs: []migrate.Dir{{Name: "core", Path: core}, {Name: "billing", Path: billing}}}
+	run := func(a App, args ...string) (int, string, string) {
+		var out, errOut bytes.Buffer
+		code := a.Run(t.Context(), append([]string{"migrate", "create", "-plain"}, args...), strings.NewReader(""), &out, &errOut)
+		return code, out.String(), errOut.String()
+	}
+	if code, _, errOut := run(app, "x"); code != ExitUsage ||
+		!strings.Contains(errOut, "the migrations have several sources (core, billing): name one with -source") {
+		t.Fatalf("several sources: exit %d %s", code, errOut)
+	}
+	if code, out, _ := run(app, "-source", "billing", "x"); code != ExitOK || !strings.Contains(out, billing) {
+		t.Fatalf("-source: exit %d %s", code, out)
+	}
+	app.CreateSource = "billing"
+	if code, out, _ := run(app, "y"); code != ExitOK || !strings.Contains(out, billing) {
+		t.Fatalf("CreateSource: exit %d %s", code, out)
+	}
+	if code, out, _ := run(app, "-source", "core", "z"); code != ExitOK || !strings.Contains(out, core) {
+		t.Fatalf("-source over CreateSource: exit %d %s", code, out)
+	}
+	only := App{Name: "keel", Dirs: []migrate.Dir{{Path: core}}}
+	if code, out, _ := run(only, "w"); code != ExitOK || !strings.Contains(out, core) {
+		t.Fatalf("the only source: exit %d %s", code, out)
+	}
+	unnamed := App{Name: "keel", Dirs: []migrate.Dir{{Path: core}, {Name: "billing", Path: billing}}}
+	if code, _, errOut := run(unnamed, "v"); code != ExitUsage || !strings.Contains(errOut, "(default, billing)") {
+		t.Fatalf("an unnamed source: exit %d %s", code, errOut)
+	}
+}
+
+func TestProductionDeclared(t *testing.T) {
+	for _, args := range [][]string{
+		{"reset", "-yes", "-yes-production"},
+		{"template", "prune", "-yes"},
+		{"migrate", "repair", "-yes", "20261024150000"},
+	} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			h := newHarness(fake.Options{Drift: true})
+			if err := h.engine.Seeds().MarkEnvironment(context.Background(), ""); err != nil {
+				t.Fatal(err)
+			}
+			h.app.Environment = seed.Production
+			if r := h.run(t, args...); r.code != ExitUsage || !strings.Contains(r.stderr, "production") {
+				t.Fatalf("an unmarked database App.Environment declares production is not guarded: exit %d %s%s", r.code, r.stdout, r.stderr)
+			}
+		})
 	}
 }

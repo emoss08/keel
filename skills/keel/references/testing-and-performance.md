@@ -15,6 +15,9 @@
   `keel.Budget(ctx, keel.MaxRoundTrips(n))`.
 - Assert an index serves a query: `keeltest.UsesIndex(t, ctx, db, q, "idx_name")` (generic plan,
   seq scans disabled).
+- Assert reference seeds converge: `keeltest.Idempotent(t, ctx, db, registry, opts)` applies them,
+  re-applies the reference seeds forced and rolled back, and fails on any change they report
+  through `Run.Changed`.
 - Exercise `keel.Retry` by returning `&pgconn.PgError{Code: "40001"}` from the transaction function.
 
 ```go

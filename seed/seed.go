@@ -4,8 +4,10 @@
 // A Registry holds Seeds. Apply runs each one in its own transaction (a keel.Write, or the
 // application's through Options.Transact), in After order, together with its bookkeeping row, so
 // a seed either applies and is recorded or leaves no trace. A Reference seed runs again when its
-// fingerprint (its name, Version, Inputs and Fingerprint function) changes; a Fixture seed runs
-// once and refuses to run against a database marked production.
+// fingerprint (its name, Version, Inputs and Fingerprint function) changes; a Once seed runs once
+// in every environment, like a migration; a Fixture seed runs once and refuses to run against a
+// database marked production. Every run of a seed is kept in keel_seed_runs (History), with the
+// rows it inserted, updated and deleted.
 package seed
 
 import (
@@ -26,15 +28,22 @@ const (
 	// Fixture data is development data: test organizations, workers, shipments. It runs once per
 	// database and never against a database marked production.
 	Fixture
+	// Once data is a backfill recorded like a migration: it runs once in every environment,
+	// production included, and never again, even when its fingerprint changes (Status reports
+	// that as Drifted). A Once seed cannot be PerTenant, since a re-run for a new tenant could apply
+	// it twice to shared data, and cannot run after a Fixture.
+	Once
 )
 
-// String returns "reference" or "fixture".
+// String returns "reference", "fixture" or "once".
 func (k Kind) String() string {
 	switch k {
 	case Reference:
 		return "reference"
 	case Fixture:
 		return "fixture"
+	case Once:
+		return "once"
 	}
 	return "unknown"
 }
@@ -43,7 +52,7 @@ func (k Kind) String() string {
 type Seed struct {
 	// Name is the seed's stable identity, the key of its bookkeeping row.
 	Name string
-	// Kind is Reference or Fixture.
+	// Kind is Reference, Once or Fixture.
 	Kind Kind
 	// Description says what the seed writes, for status output.
 	Description string
@@ -53,17 +62,25 @@ type Seed struct {
 	// only files YAML, JSON, CSV, CSVEach and Run.Open read.
 	Inputs []Input
 	// Fingerprint returns a value that joins the fingerprint, for data built from code (a
-	// permission registry, template starters).
-	Fingerprint func() string
+	// permission registry, template starters). An error fails Plan, Status and Apply, naming the
+	// seed.
+	Fingerprint func() (string, error)
 	// Version joins the fingerprint; change it when a change to Run changes what it writes.
 	Version string
-	// PerTenant runs Run once per tenant, each in its own transaction with the tenant's scope.
+	// PerTenant runs the seed for every tenant: Run once per tenant, each in its own transaction
+	// with the tenant's scope, or RunTenants once per batch of tenants.
 	PerTenant bool
-	// Timeout bounds one run of the seed, or of one tenant for a PerTenant seed. Zero means none.
+	// Timeout bounds one run of the seed, or of one tenant (one batch with RunTenants) for a
+	// PerTenant seed. Zero means none.
 	Timeout time.Duration
 	// Run does the work. Its context carries the seed's transaction and scope, so every keel call
-	// made with it joins the transaction.
+	// made with it joins the transaction. Exactly one of Run and RunTenants is set.
 	Run func(ctx context.Context, r *Run) error
+	// RunTenants does the work of a PerTenant seed for up to Options.TenantBatch pending tenants
+	// at once, in one transaction under the System scope, so set-based writes cover a batch of
+	// tenants in one statement. The tenants' keel_seed_tenants rows are written in the same
+	// transaction. Each Tenant carries its tenant column values in Values. r.Tenant is zero.
+	RunTenants func(ctx context.Context, r *Run, tenants []Tenant) error
 }
 
 // Input is one file a seed reads.
@@ -123,7 +140,9 @@ func Merge(regs ...*Registry) *Registry {
 func (g *Registry) Seeds() []*Seed { return order(g.list()) }
 
 // Validate reports every problem with the registry at once: missing names, duplicate names,
-// unknown or cyclic After seeds, Reference seeds after Fixture seeds, and unreadable inputs.
+// unknown or cyclic After seeds, Reference or Once seeds after Fixture seeds, PerTenant Once
+// seeds, seeds with neither or both of Run and RunTenants, failing Fingerprint functions and
+// unreadable inputs.
 func (g *Registry) Validate() error {
 	_, err := prepare(g.list())
 	return err

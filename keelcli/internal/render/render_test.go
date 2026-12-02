@@ -163,3 +163,44 @@ func TestPlanTextEmpty(t *testing.T) {
 		t.Fatalf("got %q", got)
 	}
 }
+
+func TestChanges(t *testing.T) {
+	if got := Changes(0, 0, 0); got != "" {
+		t.Fatalf("no changes: %q", got)
+	}
+	if got := Changes(12000, 3, 0); got != "+12,000 ~3 -0" {
+		t.Fatalf("changes: %q", got)
+	}
+}
+
+func TestSeedDiffTextEdges(t *testing.T) {
+	ref := seedport.Seed{Name: "roles", Kind: seedport.Reference}
+	got := SeedDiffText([]seedport.Result{
+		{Seed: ref, Reason: seedport.Reason{Kind: seedport.New}, Ran: true, Inserted: 1, Truncated: true,
+			Changes: []seedport.Change{{Table: "roles", Action: "merge", Key: "roles/admin"}}},
+		{Seed: seedport.Seed{Name: "broken", Kind: seedport.Once}, Reason: seedport.Reason{Kind: seedport.New},
+			Err: errors.New("seed: broken:\n  boom")},
+		{Seed: seedport.Seed{Name: "skipped"}, Reason: seedport.Reason{Kind: seedport.UpToDate}},
+	}, Plain)
+	want := "roles  reference  new\n  1 inserted, 0 updated, 0 deleted\n  ? roles/admin\n  … more changes not listed\n" +
+		"broken  once  new\n  failed: seed: broken: boom\n\n2 seeds run, 1 with changes (+1 ~0 -0).\n"
+	if got != want {
+		t.Fatalf("diff:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestSeedHistoryTable(t *testing.T) {
+	at := time.Date(2026, 12, 1, 9, 15, 0, 0, time.Local)
+	tb := SeedHistoryTable([]seedport.HistoryEntry{
+		{Name: "states", Kind: "reference", Outcome: "applied", StartedAt: at, Duration: 3 * time.Millisecond, Rows: 3},
+		{Name: "roles", Kind: "reference", Outcome: "failed", StartedAt: at, Error: "seed: roles:\n boom", Tenants: 2,
+			Revision: "4f1c2ab"},
+	}, true)
+	got := tb.String(Plain)
+	for _, want := range []string{"✓  2026-12-01 09:15  states", "3 rows", "✗  2026-12-01 09:15  roles", "failed",
+		"2  4f1c2ab   seed: roles: boom"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("table lacks %q:\n%s", want, got)
+		}
+	}
+}

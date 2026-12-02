@@ -53,6 +53,8 @@ func SeedGlyph(s seedport.State) Glyph {
 		return GlyphPartial
 	case seedport.Orphaned:
 		return Glyph{"?", Muted}
+	case seedport.Drifted:
+		return GlyphWarn
 	default:
 		return GlyphOK
 	}

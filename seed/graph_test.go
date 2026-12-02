@@ -2,6 +2,7 @@ package seed_test
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -57,6 +58,14 @@ func TestValidationReportsEveryProblem(t *testing.T) {
 	g.Add(seed.Seed{Name: "kindless", Run: noop})
 	g.Add(seed.Seed{Name: "runless", Kind: seed.Fixture})
 	g.Add(seed.Seed{Kind: seed.Fixture, Run: noop})
+	g.Add(seed.Seed{Name: "once_per_tenant", Kind: seed.Once, PerTenant: true, Run: noop})
+	g.Add(seed.Seed{Name: "once_after_fixture", Kind: seed.Once, After: []*seed.Seed{fix}, Run: noop})
+	g.Add(seed.Seed{Name: "both", Kind: seed.Reference, PerTenant: true, Run: noop,
+		RunTenants: func(context.Context, *seed.Run, []seed.Tenant) error { return nil }})
+	g.Add(seed.Seed{Name: "batch_global", Kind: seed.Reference,
+		RunTenants: func(context.Context, *seed.Run, []seed.Tenant) error { return nil }})
+	g.Add(seed.Seed{Name: "fingerprint", Kind: seed.Reference, Run: noop,
+		Fingerprint: func() (string, error) { return "", errors.New("registry not loaded") }})
 
 	err := g.Validate()
 	if err == nil {
@@ -72,6 +81,11 @@ func TestValidationReportsEveryProblem(t *testing.T) {
 		`seed "kindless" has no Kind`,
 		`seed "runless" has no Run function`,
 		"a seed has no name",
+		`seed: once seed "once_per_tenant" is PerTenant`,
+		`seed: once seed "once_after_fixture" runs after fixture seed "fix"`,
+		`seed: seed "both" sets both Run and RunTenants; set one`,
+		`seed: seed "batch_global" sets RunTenants but is not PerTenant`,
+		`seed: seed "fingerprint": Fingerprint: registry not loaded`,
 	} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("missing %q in:\n%v", want, err)

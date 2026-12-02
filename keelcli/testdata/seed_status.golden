@@ -6,6 +6,7 @@ organization_roles             reference            due       new
 organization_role_permissions  reference · tenants  due       code changed                      2026-10-26 07:30  211,000    9,000
 document_template_starters     reference            due       version changed                   2026-10-26 07:30       12
 system_agent_definitions       reference            applied   up to date                        2026-10-26 07:30        9
+backfill_rate_currency         once                 applied   once applied                      2026-10-26 07:30    1,840
 test_organizations             fixture              due       new
 workers                        fixture              due       new
 shipments                      fixture              due       new

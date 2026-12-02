@@ -17,10 +17,10 @@ const (
 	LockAcquired
 	// SeedStart reports that a seed starts, with the Reason it runs.
 	SeedStart
-	// TenantStart reports that one tenant of a PerTenant seed starts.
+	// TenantStart reports that one tenant, or one batch of tenants, of a PerTenant seed starts.
 	TenantStart
-	// TenantEnd reports that one tenant of a PerTenant seed finished, with its rows, duration and
-	// error.
+	// TenantEnd reports that one tenant, or one batch of tenants, of a PerTenant seed finished,
+	// with its rows, duration and error.
 	TenantEnd
 	// SeedEnd reports that a seed finished, with its rows, duration and error.
 	SeedEnd
@@ -62,15 +62,22 @@ type Event struct {
 	Index int
 	// Total is the number of seeds this run executes.
 	Total int
-	// Tenant is the tenant's key (TenantStart, TenantEnd).
+	// Tenant is the tenant's key (TenantStart, TenantEnd); for a batch of a RunTenants seed, the
+	// key of its first tenant.
 	Tenant string
+	// Batch is the number of tenants a TenantStart or TenantEnd covers: 1 for a Run seed, up to
+	// Options.TenantBatch for a RunTenants seed.
+	Batch int
 	// Tenants is the number of tenants a PerTenant seed runs for, excluding tenants already
 	// applied with the current fingerprint.
 	Tenants int
 	// TenantsDone is the number of those tenants finished so far.
 	TenantsDone int
-	// Rows is the number of rows reported through Run.Count (SeedEnd, TenantEnd).
+	// Rows is the number of rows reported through Run.Count and Run.Changed (SeedEnd, TenantEnd).
 	Rows int64
+	// Inserted, Updated and Deleted are the rows reported through Run.Changed (SeedEnd,
+	// TenantEnd).
+	Inserted, Updated, Deleted int64
 	// Duration is the time taken (SeedEnd, TenantEnd, RunEnd) or waited so far (LockWait).
 	Duration time.Duration
 	// Err is the failure (SeedEnd, TenantEnd, RunEnd).

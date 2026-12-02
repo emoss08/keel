@@ -52,10 +52,10 @@ func TestSampleDeploy(t *testing.T) {
 		"migrate done: 4 migrations applied in ",
 		"seed    states runs: new\n",
 		"seed    [1/3] states  reference\n",
-		"seed    [1/3] states  3 rows in ",
+		"seed    [1/3] states  3 rows (+3 ~0 -0) in ",
 		"seed    [2/3] tenant_settings  reference · 3 tenants\n",
 		"seed    [2/3] tenant_settings  tenants 3/3\n",
-		"seed    [2/3] tenant_settings  3 rows in ",
+		"seed    [2/3] tenant_settings  3 rows (+3 ~0 -0) in ",
 		"seed    [3/3] demo_items  3 rows in ",
 		"seed    done: 3 seeds applied in ",
 	)
@@ -79,7 +79,7 @@ func TestSampleDeploy(t *testing.T) {
 	s.run(t, "seed", "status").expect(t, ExitOK, "states", "applied", "tenant_settings", "demo_items")
 	s.run(t, "seed", "plan").expect(t, ExitOK, "up to date", "fixture applied", "0 seeds run.")
 	s.run(t, "seed", "plan", "-force", "states").expect(t, ExitOK, "forced", "1 seed runs.")
-	s.run(t, "seed", "apply", "-force", "states").expect(t, ExitOK, "seed    [1/1] states  3 rows in ", "done: 1 seed applied")
+	s.run(t, "seed", "apply", "-force", "states").expect(t, ExitOK, "seed    [1/1] states  0 rows in ", "done: 1 seed applied")
 
 	again := s.run(t, "up", "-json")
 	again.expect(t, ExitOK)
@@ -104,6 +104,62 @@ func TestSampleDeploy(t *testing.T) {
 	jsonDoc(t, s.run(t, "seed", "status", "-json").stdout, &seeds)
 	if len(seeds.Seeds) != 3 || seeds.Seeds[1].Rows != 3 {
 		t.Fatalf("seed status %+v", seeds)
+	}
+}
+
+func TestSampleDeferredTenantsDiffAndHistory(t *testing.T) {
+	s := newSample(t)
+	s.run(t, "up", "-tenants=defer").expect(t, ExitOK, "seed    tenant_settings skips: deferred\n",
+		"seed    done: 2 seeds applied")
+	if n := dbScalar[int](t, s.dsn, "SELECT count(*) FROM tenant_settings"); n != 0 {
+		t.Fatalf("%d tenant settings after a deferred up", n)
+	}
+	s.run(t, "seed", "status").expect(t, ExitOK, "tenant_settings  reference · tenants  due")
+	s.run(t, "seed", "plan", "-diff").expect(t, ExitOK, "tenant_settings  reference · tenants  new\n"+
+		"  3 inserted, 0 updated, 0 deleted · 3 tenants\n", "1 seed runs, 1 with changes (+3 ~0 -0).")
+	if n := dbScalar[int](t, s.dsn, "SELECT count(*) FROM tenant_settings"); n != 0 {
+		t.Fatalf("the diff left %d tenant settings", n)
+	}
+	s.run(t, "seed", "apply", "-tenants-only").expect(t, ExitOK, "seed    [1/1] tenant_settings  3 rows (+3 ~0 -0) in ",
+		"seed    done: 1 seed applied")
+	s.run(t, "seed", "plan", "-diff").expect(t, ExitOK, "Nothing to apply: no seed would run.")
+
+	dbExec(t, s.dsn, "UPDATE states SET name = 'Calif.' WHERE code = 'CA'")
+	diff := s.run(t, "seed", "plan", "-diff", "-force", "states")
+	diff.expect(t, ExitOK, "states  reference  forced\n  0 inserted, 1 updated, 0 deleted\n  ~ states/CA (name)\n")
+	if name := dbScalar[string](t, s.dsn, "SELECT name FROM states WHERE code = 'CA'"); name != "Calif." {
+		t.Fatalf("the diff left CA named %q", name)
+	}
+	var doc struct {
+		Seeds []struct {
+			Name    string
+			Ran     bool
+			Updated int64
+			Changes []struct{ Table, Action, Key string }
+		}
+	}
+	jsonDoc(t, s.run(t, "seed", "plan", "-diff", "-force", "-json", "states").stdout, &doc)
+	if len(doc.Seeds) != 3 || !doc.Seeds[0].Ran || doc.Seeds[0].Updated != 1 || len(doc.Seeds[0].Changes) != 1 ||
+		doc.Seeds[0].Changes[0].Key != "states/CA" || doc.Seeds[1].Ran {
+		t.Fatalf("diff json %+v", doc)
+	}
+
+	s.run(t, "seed", "history").expect(t, ExitOK, "tenant_settings", "states", "demo_items", "+3 ~0 -0", "3 rows")
+	var hist struct {
+		History []struct {
+			Name, Outcome, Version string
+			Tenants                int
+			Inserted               int64
+		}
+	}
+	jsonDoc(t, s.run(t, "seed", "history", "-json", "tenant_settings").stdout, &hist)
+	if len(hist.History) != 1 || hist.History[0].Tenants != 3 || hist.History[0].Inserted != 3 ||
+		hist.History[0].Outcome != "applied" || hist.History[0].Version != "1.0.0" {
+		t.Fatalf("history %+v", hist)
+	}
+	jsonDoc(t, s.run(t, "seed", "history", "-json", "-limit", "1").stdout, &hist)
+	if len(hist.History) != 1 || hist.History[0].Name != "tenant_settings" {
+		t.Fatalf("history -limit 1 %+v", hist)
 	}
 }
 

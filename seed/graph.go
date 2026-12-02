@@ -79,11 +79,21 @@ func checkNames(seeds []*Seed) []error {
 
 func checkSeed(s *Seed, member map[*Seed]bool) []error {
 	var errs []error
-	if s.Kind != Reference && s.Kind != Fixture {
-		errs = append(errs, fmt.Errorf("seed: %s has no Kind (seed.Reference or seed.Fixture)", label(s)))
+	if s.Kind != Reference && s.Kind != Fixture && s.Kind != Once {
+		errs = append(errs, fmt.Errorf("seed: %s has no Kind (seed.Reference, seed.Once or seed.Fixture)",
+			label(s)))
 	}
-	if s.Run == nil {
+	if s.Kind == Once && s.PerTenant {
+		errs = append(errs, fmt.Errorf("seed: once %s is PerTenant; a once seed runs one time for the whole "+
+			"database, so use a Reference seed for per-tenant data", label(s)))
+	}
+	switch {
+	case s.Run == nil && s.RunTenants == nil:
 		errs = append(errs, fmt.Errorf("seed: %s has no Run function", label(s)))
+	case s.Run != nil && s.RunTenants != nil:
+		errs = append(errs, fmt.Errorf("seed: %s sets both Run and RunTenants; set one", label(s)))
+	case s.RunTenants != nil && !s.PerTenant:
+		errs = append(errs, fmt.Errorf("seed: %s sets RunTenants but is not PerTenant", label(s)))
 	}
 	if s.Timeout < 0 {
 		errs = append(errs, fmt.Errorf("seed: %s has a negative Timeout", label(s)))
@@ -97,9 +107,9 @@ func checkSeed(s *Seed, member map[*Seed]bool) []error {
 		case !member[a]:
 			errs = append(errs, fmt.Errorf("seed: %s runs after %s, which is not in the registry", label(s),
 				label(a)))
-		case s.Kind == Reference && a.Kind == Fixture:
-			errs = append(errs, fmt.Errorf("seed: reference %s runs after fixture %s; reference data "+
-				"cannot depend on development data", label(s), label(a)))
+		case s.Kind != Fixture && a.Kind == Fixture:
+			errs = append(errs, fmt.Errorf("seed: %s %s runs after fixture %s; data every environment gets "+
+				"cannot depend on development data", s.Kind, label(s), label(a)))
 		}
 	}
 	return errs
@@ -242,7 +252,11 @@ func callFingerprint(s *Seed) (code string, err error) {
 			err = fmt.Errorf("seed: %s: Fingerprint panicked: %v", label(s), v)
 		}
 	}()
-	return s.Fingerprint(), nil
+	code, err = s.Fingerprint()
+	if err != nil {
+		return "", fmt.Errorf("seed: %s: Fingerprint: %w", label(s), err)
+	}
+	return code, nil
 }
 
 // addInput resolves one declared input, hashing each file it names.

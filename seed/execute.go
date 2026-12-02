@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -108,65 +109,106 @@ func (a *applier) runSeed(ctx context.Context, j *job) {
 	}
 	if err := a.acquire(ctx); err != nil {
 		a.emit(j.event(SeedStart))
-		a.finish(j, start, 0, 0, 0, err)
+		a.finish(j, start, tally{}, 0, 0, err)
 		return
 	}
 	defer a.release()
 	a.emit(j.event(SeedStart))
-	r := a.newRun(j.prep, Tenant{})
-	err := a.transact(a.system(ctx), r, func(ctx context.Context) error {
-		return writeSeed(ctx, a.db, j.prep, time.Since(start), r.Rows())
+	r := a.newRun(j.prep, Tenant{}, nil)
+	sys := a.system(ctx)
+	err := a.transact(sys, r, func(ctx context.Context) error {
+		if err := writeSeed(ctx, a.db, j.prep, time.Since(start), r.Rows()); err != nil {
+			return err
+		}
+		return writeRun(ctx, a.db, a.runRec(j.prep, start, 0, tallyOf(r), nil))
 	})
-	var rows int64
+	var t tally
 	if err == nil {
-		rows = r.Rows()
+		t = tallyOf(r)
+	} else {
+		err = a.recordFailure(ctx, a.runRec(j.prep, start, 0, tally{}, err))
 	}
-	a.finish(j, start, rows, 0, 0, err)
+	a.finish(j, start, t, 0, 0, err)
 }
 
-// finish records a seed's result and reports its end. rows counts committed rows only.
-func (a *applier) finish(j *job, start time.Time, rows int64, tenants, applied int, err error) {
+// finish records a seed's result and reports its end. t counts committed (or, in a Rollback run,
+// rolled back) work only.
+func (a *applier) finish(j *job, start time.Time, t tally, tenants, applied int, err error) {
 	if err != nil {
 		err = fmt.Errorf("seed: %s: %w", j.prep.seed.Name, err)
 	}
 	d := time.Since(start)
 	*j.res = Result{Seed: j.prep.seed, Name: j.prep.seed.Name, Reason: j.item.Reason, Ran: err == nil,
-		Tenants: applied, Rows: rows, Duration: d, Err: err}
+		Tenants: applied, Rows: t.rows, Inserted: t.inserted, Updated: t.updated, Deleted: t.deleted,
+		Changes: t.changes, ChangesTruncated: t.truncated, Duration: d, Err: err}
 	e := j.event(SeedEnd)
-	e.Tenants, e.TenantsDone, e.Rows, e.Duration, e.Err = tenants, applied, rows, d, err
+	e.Tenants, e.TenantsDone, e.Duration, e.Err = tenants, applied, d, err
+	e.Rows, e.Inserted, e.Updated, e.Deleted = t.rows, t.inserted, t.updated, t.deleted
 	a.emit(e)
 }
 
-// runPerTenant runs a PerTenant seed for each tenant not yet applied with its fingerprint, then
-// records the seed once every tenant succeeded.
+// runPerTenant runs a PerTenant seed for each tenant not yet applied with its fingerprint, one
+// tenant (Run) or one batch of tenants (RunTenants) per transaction, then records the seed once
+// every tenant succeeded.
 func (a *applier) runPerTenant(ctx context.Context, j *job, start time.Time) {
 	sys := a.system(ctx)
 	pending, err := a.pendingTenants(ctx, sys, j)
 	if err != nil {
 		a.emit(j.event(SeedStart))
-		a.finish(j, start, 0, 0, 0, err)
+		a.finish(j, start, tally{}, 0, 0, a.recordFailure(ctx, a.runRec(j.prep, start, 0, tally{}, err)))
 		return
 	}
 	e := j.event(SeedStart)
 	e.Tenants = len(pending)
 	a.emit(e)
-	tr := &tenantRun{a: a, j: j, tenants: pending}
+	tr := &tenantRun{a: a, j: j, total: len(pending), units: a.units(j.prep.seed, pending),
+		tally: &sharedTally{limit: a.limit}}
 	err = tr.run(ctx)
-	rows, applied := tr.rows.Load(), int(tr.applied.Load())
-	if err == nil {
-		err = a.record(sys, j.prep, time.Since(start), rows)
+	t, applied := tr.tally.get(), int(tr.applied.Load())
+	switch {
+	case err != nil && !tr.recorded.Load():
+		err = a.recordFailure(ctx, a.runRec(j.prep, start, applied, t, err))
+	case err == nil && !a.opts.Rollback:
+		history := j.prep.seed.RunTenants == nil || len(pending) == 0
+		err = a.recordSeed(sys, j.prep, start, t, applied, history)
+		if err != nil {
+			err = a.recordFailure(ctx, a.runRec(j.prep, start, applied, t, err))
+		}
 	}
-	a.finish(j, start, rows, len(pending), applied, err)
+	a.finish(j, start, t, len(pending), applied, err)
 }
 
-// record writes a PerTenant seed's bookkeeping row in its own transaction.
-func (a *applier) record(ctx context.Context, p *prepared, d time.Duration, rows int64) error {
+// units splits the pending tenants into the transactions that seed them: one tenant each for Run,
+// up to TenantBatch for RunTenants.
+func (a *applier) units(s *Seed, pending []Tenant) [][]Tenant {
+	size := 1
+	if s.RunTenants != nil {
+		size = a.batch
+	}
+	units := make([][]Tenant, 0, (len(pending)+size-1)/size)
+	for chunk := range slices.Chunk(pending, size) {
+		units = append(units, chunk)
+	}
+	return units
+}
+
+// recordSeed writes a PerTenant seed's bookkeeping row, and its keel_seed_runs row when history is
+// set (batches record their own), in a transaction of its own.
+func (a *applier) recordSeed(ctx context.Context, p *prepared, start time.Time, t tally, tenants int,
+	history bool,
+) error {
 	if err := a.acquire(ctx); err != nil {
 		return err
 	}
 	defer a.release()
 	return a.tx(ctx, func(ctx context.Context) error {
-		return writeSeed(ctx, a.db, p, d, rows)
+		if err := writeSeed(ctx, a.db, p, time.Since(start), t.rows); err != nil {
+			return err
+		}
+		if !history {
+			return nil
+		}
+		return writeRun(ctx, a.db, a.runRec(p, start, tenants, t, nil))
 	})
 }
 
@@ -174,12 +216,14 @@ func (a *applier) record(ctx context.Context, p *prepared, d time.Duration, rows
 // otherwise those not yet applied with the seed's fingerprint.
 func (a *applier) pendingTenants(ctx, sys context.Context, j *job) ([]Tenant, error) {
 	done := map[string]bool{}
-	if j.item.Reason != Forced {
+	if j.item.Reason != Forced && a.ready {
 		var err error
 		if done, err = doneTenants(ctx, keel.Pool(a.db), j.prep); err != nil {
 			return nil, err
 		}
 	}
+	columns := len(a.db.TenantColumns())
+	batched := j.prep.seed.RunTenants != nil
 	seen := map[string]bool{}
 	var pending []Tenant
 	var errs []error
@@ -187,14 +231,9 @@ func (a *applier) pendingTenants(ctx, sys context.Context, j *job) ([]Tenant, er
 		if err != nil {
 			return nil, fmt.Errorf("list tenants: %w", err)
 		}
-		switch {
-		case t.Key == "":
-			errs = append(errs, fmt.Errorf("tenant %q has no Key", t.Name))
-		case seen[t.Key]:
-			errs = append(errs, fmt.Errorf("tenant %q is listed twice", t.Key))
-		case t.Context == nil:
-			errs = append(errs, fmt.Errorf("tenant %q has no Context", t.Key))
-		case !done[t.Key]:
+		if err := checkTenant(t, seen, batched, columns); err != nil {
+			errs = append(errs, err)
+		} else if !done[t.Key] {
 			pending = append(pending, t)
 		}
 		seen[t.Key] = true
@@ -202,22 +241,43 @@ func (a *applier) pendingTenants(ctx, sys context.Context, j *job) ([]Tenant, er
 	return pending, errors.Join(errs...)
 }
 
-// tenantRun runs one PerTenant seed across its tenants, up to Parallel at once, and starts no
-// tenant after one fails.
-type tenantRun struct {
-	a       *applier
-	j       *job
-	tenants []Tenant
-	done    atomic.Int64
-	applied atomic.Int64
-	rows    atomic.Int64
-	failed  atomic.Bool
+// checkTenant refuses a tenant a seed cannot run for: one without a key, listed twice, without a
+// Context for a Run seed, or without a value per tenant column for a RunTenants seed.
+func checkTenant(t Tenant, seen map[string]bool, batched bool, columns int) error {
+	switch {
+	case t.Key == "":
+		return fmt.Errorf("tenant %q has no Key", t.Name)
+	case seen[t.Key]:
+		return fmt.Errorf("tenant %q is listed twice", t.Key)
+	case !batched && t.Context == nil:
+		return fmt.Errorf("tenant %q has no Context", t.Key)
+	case batched && len(t.Values) != columns:
+		return fmt.Errorf("tenant %q has %d Values; the database has %d tenant columns", t.Key, len(t.Values),
+			columns)
+	}
+	return nil
 }
 
-// run seeds the tenants on a pool of up to Parallel goroutines and returns their errors joined.
+// tenantRun runs one PerTenant seed across its tenants, one unit (a tenant, or a batch of tenants)
+// per transaction, up to Parallel at once, and starts no unit after one fails.
+type tenantRun struct {
+	a     *applier
+	j     *job
+	units [][]Tenant
+	total int
+	tally *sharedTally
+	// done counts the tenants finished, applied those committed.
+	done    atomic.Int64
+	applied atomic.Int64
+	failed  atomic.Bool
+	// recorded reports that a failed batch wrote its keel_seed_runs row.
+	recorded atomic.Bool
+}
+
+// run seeds the units on a pool of up to Parallel goroutines and returns their errors joined.
 func (t *tenantRun) run(ctx context.Context) error {
-	p := pool.New().WithErrors().WithMaxGoroutines(max(min(t.a.parallel, len(t.tenants)), 1))
-	for _, tn := range t.tenants {
+	p := pool.New().WithErrors().WithMaxGoroutines(max(min(t.a.parallel, len(t.units)), 1))
+	for _, u := range t.units {
 		if t.failed.Load() {
 			break
 		}
@@ -225,7 +285,7 @@ func (t *tenantRun) run(ctx context.Context) error {
 			if t.failed.Load() {
 				return nil
 			}
-			err := t.one(ctx, tn)
+			err := t.one(ctx, u)
 			if err != nil {
 				t.failed.Store(true)
 			}
@@ -235,33 +295,65 @@ func (t *tenantRun) run(ctx context.Context) error {
 	return p.Wait()
 }
 
-// one runs the seed for one tenant, in the tenant's scope, recording the tenant in the same
-// transaction.
-func (t *tenantRun) one(ctx context.Context, tn Tenant) error {
-	a := t.a
+// one runs the seed for one unit: a tenant in the tenant's scope (Run), or a batch of tenants under
+// the System scope (RunTenants), recording the tenants (and a batch's run) in the same transaction.
+func (t *tenantRun) one(ctx context.Context, unit []Tenant) error {
+	a, p := t.a, t.j.prep
+	first := unit[0]
 	if err := a.acquire(ctx); err != nil {
-		return fmt.Errorf("tenant %q: %w", tn.Key, err)
+		return fmt.Errorf("tenant %q: %w", first.Key, err)
 	}
 	defer a.release()
 	e := t.j.event(TenantStart)
-	e.Tenant, e.Tenants, e.TenantsDone = tn.Key, len(t.tenants), int(t.done.Load())
+	e.Tenant, e.Batch, e.Tenants, e.TenantsDone = first.Key, len(unit), t.total, int(t.done.Load())
 	a.emit(e)
 	start := time.Now()
-	r := a.newRun(t.j.prep, tn)
-	err := a.transact(tn.Context(ctx), r, func(ctx context.Context) error {
-		return writeTenant(ctx, a.db, t.j.prep, tn.Key)
-	})
-	var rows int64
-	if err != nil {
-		err = fmt.Errorf("tenant %q: %w", tn.Key, err)
+	keys := make([]string, len(unit))
+	for i, tn := range unit {
+		keys[i] = tn.Key
+	}
+	var r *Run
+	var err error
+	if p.seed.RunTenants != nil {
+		r = a.newRun(p, Tenant{}, unit)
+		err = a.transact(a.system(ctx), r, func(ctx context.Context) error {
+			if err := writeTenants(ctx, a.db, p, keys); err != nil {
+				return err
+			}
+			return writeRun(ctx, a.db, a.runRec(p, start, len(unit), tallyOf(r), nil))
+		})
 	} else {
-		rows = r.Rows()
-		t.rows.Add(rows)
-		t.applied.Add(1)
+		r = a.newRun(p, first, nil)
+		err = a.transact(first.Context(ctx), r, func(ctx context.Context) error {
+			return writeTenants(ctx, a.db, p, keys)
+		})
+	}
+	var tl tally
+	if err != nil {
+		err = t.fail(ctx, unit, start, err)
+	} else {
+		tl = tallyOf(r)
+		t.tally.add(tl)
+		t.applied.Add(int64(len(unit)))
 	}
 	e = t.j.event(TenantEnd)
-	e.Tenant, e.Tenants, e.TenantsDone = tn.Key, len(t.tenants), int(t.done.Add(1))
-	e.Rows, e.Duration, e.Err = rows, time.Since(start), err
+	e.Tenant, e.Batch, e.Tenants, e.TenantsDone = first.Key, len(unit), t.total, int(t.done.Add(int64(len(unit))))
+	e.Rows, e.Inserted, e.Updated, e.Deleted = tl.rows, tl.inserted, tl.updated, tl.deleted
+	e.Duration, e.Err = time.Since(start), err
 	a.emit(e)
 	return err
+}
+
+// fail names the unit in its error and, for a batch, records the failed run.
+func (t *tenantRun) fail(ctx context.Context, unit []Tenant, start time.Time, err error) error {
+	if len(unit) == 1 {
+		err = fmt.Errorf("tenant %q: %w", unit[0].Key, err)
+	} else {
+		err = fmt.Errorf("tenants %q to %q: %w", unit[0].Key, unit[len(unit)-1].Key, err)
+	}
+	if t.j.prep.seed.RunTenants == nil {
+		return err
+	}
+	t.recorded.Store(true)
+	return t.a.recordFailure(ctx, t.a.runRec(t.j.prep, start, len(unit), tally{}, err))
 }
