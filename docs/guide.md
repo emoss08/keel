@@ -4413,7 +4413,9 @@ tenants lists nothing again.
   `seed.TenantsAdded` in the next plan and `seed.Changed` in `Status`, and runs for the tenants it
   owes.
 - **Deferring.** With `SkipTenants` the creator runs and marks, and the `PerTenant` seeds and every
-  seed after them are `Deferred`; `OnlyTenants` or the next full run applies the new tenants.
+  seed after them are `Deferred`, except the creator and the seeds it runs after, which run even
+  when they run after one of those `PerTenant` seeds; `OnlyTenants` or the next full run applies
+  the new tenants.
 - **Failure.** A failed catch-up fails the creator's result (its rows stay committed) and stops
   the run; the marks make the next run finish it.
 - **Concurrency.** With `Parallel` above 1, a `PerTenant` seed still running when the creator

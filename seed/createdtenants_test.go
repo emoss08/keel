@@ -296,3 +296,28 @@ func TestPruneDeletesNewTenantsMarks(t *testing.T) {
 	eq(t, strings.Join(must(kept.Prune(ctx, d))(t), ","), "customers,settings")
 	eq(t, scalar[int64](t, d, "SELECT count(*) FROM keel_meta WHERE key LIKE 'new_tenants/%'"), int64(0))
 }
+
+func TestACreatorAfterAnAppliedPerTenantSeedRunsWhileTenantsAreDeferred(t *testing.T) {
+	ctx := context.Background()
+	d := newDB(t)
+	tt := newTenantTable(t, d, "t1")
+	c := newCreatedTenants(tt)
+	o := opts(nil)
+	o.Tenants = tt.list
+	must(c.g.Apply(ctx, d, o))(t)
+	mid := c.g.Add(seed.Seed{Name: "mid", Kind: seed.Reference, After: []*seed.Seed{c.customers}, Run: noop})
+	c.g.Add(seed.Seed{Name: "creator2", Kind: seed.Reference, CreatesTenants: true,
+		After: []*seed.Seed{mid}, Run: tt.creator("t4")})
+
+	o.SkipTenants = true
+	rep := must(c.g.Apply(ctx, d, o))(t)
+	eq(t, result(t, rep, "mid").Ran, true)
+	eq(t, result(t, rep, "creator2").Ran, true)
+	eq(t, result(t, rep, "customers").Reason, seed.Deferred)
+	eq(t, scalar[int64](t, d, "SELECT count(*) FROM test_tenants WHERE key = 't4'"), int64(1))
+
+	o.SkipTenants, o.OnlyTenants = false, true
+	rep = must(c.g.Apply(ctx, d, o))(t)
+	eq(t, result(t, rep, "customers").Tenants, 1)
+	eq(t, customersIn(t, d, "t4"), int64(1))
+}

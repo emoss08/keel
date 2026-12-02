@@ -160,22 +160,22 @@ func (gr *graph) plan(st *state, opts Options) (Plan, error) {
 		}
 		base[i] = it
 	}
-	items := deferAll(base, opts)
+	items := deferAll(base, opts, nil)
 	if creators := creating(items); len(creators) > 0 {
 		addCreatedTenants(base, creators)
-		items = deferAll(base, opts)
+		items = deferAll(base, opts, creatorsFirst(items))
 	}
 	return Plan{Environment: st.env, Seeds: items}, nil
 }
 
 // deferAll returns a copy of items with every seed that would run but is left for another run
-// Deferred, in dependency order.
-func deferAll(items []PlanItem, opts Options) []PlanItem {
+// Deferred, in dependency order. The seeds of keep are never Deferred: see creatorsFirst.
+func deferAll(items []PlanItem, opts Options, keep map[*Seed]bool) []PlanItem {
 	out := slices.Clone(items)
 	deferred := map[*Seed]bool{}
 	for i := range out {
 		it := &out[i]
-		if !it.Run {
+		if !it.Run || keep[it.Seed] {
 			continue
 		}
 		if detail := deferral(it.Seed, opts, deferred); detail != "" {
@@ -195,6 +195,34 @@ func creating(items []PlanItem) []string {
 		}
 	}
 	return out
+}
+
+// creatorsFirst returns the CreatesTenants seeds of items that run and every seed of items they
+// run after that runs. Those run whatever addCreatedTenants then defers: an applied PerTenant seed
+// is Deferred only for the tenants the creators insert, so deferring the creators (or what they
+// wait for) with it would create none, and leave the PerTenant seed nothing to wait for.
+func creatorsFirst(items []PlanItem) map[*Seed]bool {
+	runs := map[*Seed]bool{}
+	for _, it := range items {
+		runs[it.Seed] = it.Run
+	}
+	keep := map[*Seed]bool{}
+	var add func(s *Seed)
+	add = func(s *Seed) {
+		if keep[s] || !runs[s] {
+			return
+		}
+		keep[s] = true
+		for _, a := range s.After {
+			add(a)
+		}
+	}
+	for _, it := range items {
+		if it.Run && it.Seed.CreatesTenants {
+			add(it.Seed)
+		}
+	}
+	return keep
 }
 
 // owesTenants reports whether a PerTenant seed's item, which does not run, is applied and so owes
