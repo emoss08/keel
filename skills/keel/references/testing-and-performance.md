@@ -2,9 +2,16 @@
 
 ## Testing an application
 
-- Get one database per test binary from `migrate.Template` (built once per migrations + `Key`, copied in milliseconds),
-  with `Prepare` loading reference seeds; open the app's `keel.DB` with its real `Config`; call the
-  returned drop function at the end.
+- Give each test its own database: `keeltest.Database(t, ctx, keeltest.TemplateOptions{Admin,
+  Migrations, Config, Seeds, SeedOptions, Fixtures})` (`keeltest.Clone` returns the DSN instead).
+  It builds a template (migrations, then reference/once seeds, fixtures with `Fixtures`) once per
+  migrations + seed fingerprints under an advisory lock, reuses it across runs, rebuilds when a
+  migration or seed changes, copies it per test and drops the copy at cleanup. `Seeds` is any
+  `seed.Registry` (`seedfile.Set.Registry()`).
+- Validate seeded rows with the domain's rules: `keeltest.Rows(t, systemCtx, db, tenantdb.Organizations)`
+  returns every row as the table's row type, across tenants, in primary key order.
+- Lower level: `migrate.Template` with a `Key` and a `Prepare` (below), for one database per test
+  binary.
 - Give **each test its own random tenant** on its context. Tenancy keeps tests apart, so they can
   run with `t.Parallel()` against one database and need no cleanup.
 - Test system jobs under a system scope; assert scope errors with `errors.Is(err, keel.ErrNoScope)` etc.

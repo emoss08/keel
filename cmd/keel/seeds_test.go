@@ -23,7 +23,7 @@ databases:
 `
 
 // inventoryManifest is notes' schema manifest: one tenant table.
-const inventoryManifest = `{"version": 1, "tables": [{"name": "notes", "model": "m.Note", "idPrefix": "nte_",
+const inventoryManifest = `{"version": 2, "tables": [{"name": "notes", "model": "m.Note", "idPrefix": "nte_",
   "primaryKey": ["id", "org_id"], "columns": [{"name": "id", "type": "text", "autoId": true},
   {"name": "org_id", "type": "text"}, {"name": "body", "type": "text"}]}]}`
 

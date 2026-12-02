@@ -12,7 +12,7 @@ import (
 
 // e2eManifest describes the end-to-end project's tables as keel gen -manifest would.
 const e2eManifest = `{
-  "version": 1,
+  "version": 2,
   "tables": [
     {
       "name": "plants",
@@ -20,9 +20,9 @@ const e2eManifest = `{
       "idPrefix": "plt_",
       "primaryKey": ["id"],
       "columns": [
-        {"name": "id", "type": "text", "autoId": true},
-        {"name": "code", "type": "text"},
-        {"name": "name", "type": "text"}
+        {"name": "id", "field": "ID", "kind": "string", "type": "text", "autoId": true},
+        {"name": "code", "field": "Code", "kind": "string", "type": "text"},
+        {"name": "name", "field": "Name", "kind": "string", "type": "text"}
       ]
     },
     {
@@ -31,9 +31,9 @@ const e2eManifest = `{
       "idPrefix": "wrk_",
       "primaryKey": ["id"],
       "columns": [
-        {"name": "id", "type": "text", "autoId": true},
-        {"name": "plant_id", "type": "text"},
-        {"name": "name", "type": "text"}
+        {"name": "id", "field": "ID", "kind": "string", "type": "text", "autoId": true},
+        {"name": "plant_id", "field": "PlantID", "kind": "string", "type": "text"},
+        {"name": "name", "field": "Name", "kind": "string", "type": "text"}
       ],
       "references": [{"columns": ["plant_id"], "table": "plants", "toColumns": ["id"]}]
     }

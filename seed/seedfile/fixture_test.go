@@ -140,7 +140,7 @@ var ddl = []string{
 }
 
 // manifestJSON describes the tables as keel gen -manifest would.
-const manifestJSON = `{"version": 1, "tables": [
+const manifestJSON = `{"version": 2, "tables": [
  {"name": "business_units", "model": "t.BusinessUnit", "idPrefix": "bu_", "primaryKey": ["id"], "columns": [
   {"name": "id", "type": "text", "autoId": true}, {"name": "name", "type": "text"},
   {"name": "version", "type": "bigint", "version": true}, {"name": "created_at", "type": "bigint", "createdAt": true},

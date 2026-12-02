@@ -42,7 +42,7 @@ func manifest(table, prefix string, refs ...string) string {
 		cols += `, {"name": "` + col + `", "type": "text"}`
 		references = append(references, `{"columns": ["`+col+`"], "table": "`+r+`", "toColumns": ["id"]}`)
 	}
-	return `{"version": 1, "tables": [{"name": "` + table + `", "model": "m.M", "idPrefix": "` + prefix +
+	return `{"version": 2, "tables": [{"name": "` + table + `", "model": "m.M", "idPrefix": "` + prefix +
 		`", "primaryKey": ["id"], "columns": [` + cols + `], "references": [` + strings.Join(references, ", ") + `]}]}`
 }
 

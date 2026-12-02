@@ -78,14 +78,15 @@ func TestCheck(t *testing.T) {
 	}
 
 	t.Setenv("PLANT_DSN", dsn)
-	if code, _, errOut := cli(t, "-db", "plant", "check", "-catalog"); code != 3 || !strings.Contains(errOut, "keel: check plant: seed check found problems") {
+	if code, _, errOut := cli(t, "-db", "plant", "check", "-catalog"); code != 3 || !strings.Contains(errOut, "keel: check plant: verify, seed check found problems") {
 		t.Fatalf("-catalog before up: exit %d %s", code, errOut)
 	}
 	ok(t, "-db", "plant", "up")
-	contains(t, "check -catalog", ok(t, "-db", "plant", "check", "-catalog", "-plain"), "check out, against the database's catalog too.")
+	contains(t, "check -catalog", ok(t, "-db", "plant", "check", "-catalog", "-plain"), "No drift: 2 tables checked.",
+		"check out, against the database's catalog too.")
 	contains(t, "a database without seeds opens nothing for -catalog", ok(t, "-db", "mail", "check", "-catalog"), "mail has no seed files.")
 	t.Setenv("PLANT_DSN", "postgres://plant:plant-secret@127.0.0.1:1/plant?connect_timeout=5")
-	if code, _, errOut := cli(t, "-db", "plant", "check", "-catalog"); code != 1 || !strings.Contains(errOut, "keel: check plant: seed check failed") ||
+	if code, _, errOut := cli(t, "-db", "plant", "check", "-catalog"); code != 1 || !strings.Contains(errOut, "keel: check plant: verify, seed check failed") ||
 		strings.Contains(errOut, "plant-secret") {
 		t.Fatalf("-catalog with an unreachable database: exit %d %s", code, errOut)
 	}

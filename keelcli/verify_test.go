@@ -1,6 +1,8 @@
 package keelcli
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -53,4 +55,47 @@ func TestVerifyCommand(t *testing.T) {
 		doc.Drifts[1].Fix == "" {
 		t.Fatalf("json %+v", doc)
 	}
+}
+
+// writeManifest writes the schema manifest of tables and returns its path.
+func writeManifest(t *testing.T, tables ...*schema.Table) string {
+	t.Helper()
+	b, err := schema.NewManifest(tables).Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "keel.schema.json")
+	if err := os.WriteFile(path, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestVerifyCommandFromAManifest(t *testing.T) {
+	s := newSample(t)
+	s.run(t, "migrate", "up", "-plain").expect(t, ExitOK)
+	s.app.Manifest = writeManifest(t, sampleItems(schema.KindInt32, schema.FlagNullable))
+	s.run(t, "help").expect(t, ExitOK, "verify", "compare the models with the database's tables")
+	s.run(t, "verify", "-plain").expect(t, ExitOK, "No drift: 1 table checked.")
+
+	drifted := sampleItems(schema.KindInt16, 0)
+	s.app.Manifest = writeManifest(t, drifted)
+	fromManifest := s.run(t, "verify", "-json")
+	s.app.Tables = func() []*schema.Table { return []*schema.Table{drifted} }
+	fromTables := s.run(t, "verify", "-json")
+	if fromManifest.code != ExitProblems || fromManifest.stdout != fromTables.stdout {
+		t.Fatalf("the manifest and the tables verify differently: exit %d\n%s\n%s", fromManifest.code,
+			fromManifest.stdout, fromTables.stdout)
+	}
+	s.app.Tables = nil
+
+	old := filepath.Join(t.TempDir(), "old.json")
+	if err := os.WriteFile(old, []byte(`{"version": 1, "tables": []}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s.app.Manifest = old
+	s.run(t, "verify").expect(t, ExitFailure, "keelcli: verify: "+old+": schema: read manifest: version 1 was "+
+		"written by an older keel gen; run keel gen -manifest again to write version 2")
+	s.app.Manifest = filepath.Join(t.TempDir(), "none.json")
+	s.run(t, "verify").expect(t, ExitFailure, "keelcli: verify: schema manifest (keel gen -manifest writes it): open ")
 }

@@ -15,6 +15,7 @@ type valueSource uint8
 const (
 	fromLiteral valueSource = iota
 	fromColumn
+	fromTenant
 	fromEventID
 	fromEventType
 	fromOccurredAt
@@ -43,8 +44,8 @@ func (t template) columns() []string {
 }
 
 // build returns the payload of an event: vals holds every column the template reads (the
-// written row's, or the tenant's), as JSON.
-func (t template) build(vals map[string]json.RawMessage, id, typ string, occurredAt int64) []byte {
+// written row's) and tenant every tenant column, as JSON.
+func (t template) build(vals, tenant map[string]json.RawMessage, id, typ string, occurredAt int64) []byte {
 	var b []byte
 	for _, p := range t {
 		switch p.source {
@@ -52,6 +53,8 @@ func (t template) build(vals map[string]json.RawMessage, id, typ string, occurre
 			b = append(b, p.lit...)
 		case fromColumn:
 			b = append(b, vals[p.column]...)
+		case fromTenant:
+			b = append(b, tenant[p.column]...)
 		case fromEventID:
 			b = appendString(b, id)
 		case fromEventType:
@@ -216,12 +219,12 @@ func (c *templateCompiler) text(path, s string) {
 		c.out = append(c.out, part{source: fromColumn, column: field})
 	case scope == "tenant" && slices.Contains(c.l.cfg.Tenants.Columns, field):
 		for _, t := range c.tables {
-			if info := c.l.tables[t]; info != nil && !info.isTenant(field) {
+			if info := c.l.tables[t]; info != nil && !info.has(tenantColumn(c.l.cfg.Tenants, t, field)) {
 				c.fail("payload %s: %s has no tenant column %s", path, t, field)
 				return
 			}
 		}
-		c.out = append(c.out, part{source: fromColumn, column: field})
+		c.out = append(c.out, part{source: fromTenant, column: field})
 	default:
 		c.fail("payload %s: unknown value %q ($row.<column>, $tenant.<column>, $event.id, $event.type, "+
 			"$event.occurredAt)", path, s)

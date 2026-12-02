@@ -3,7 +3,8 @@
 //
 //	keel gen [-out {dir}/{name}db] [-kinds keelkinds] [-tables keeltables] [-manifest path] [-check] ./internal/...
 //	keel [-project path] [-db name] <command> [flags] [args]
-//	keel <up | migrate status | seed status | seed plan | seed check> -all
+//	keel <up | migrate status | seed status | seed plan | seed check | verify> -all
+//	keel verify
 //	keel check [-catalog]
 //	keel logins | seed check | seed inventory [-out path] [-check]
 //	keel migrate <command> [-dsn DSN] [-dir [name=]path]... [flags] [args]
@@ -15,10 +16,12 @@
 // When the working directory or one above it holds a keel.yaml, or -project names one, every
 // command but gen, skill, analytics and version runs against a database of that project file
 // (package project): -db names it, a file with one database needs none, and -all runs up,
-// migrate status, seed status, seed plan and seed check against each in file order. keel check
-// runs every offline check (migrate lint -all, migrate stamp -check, seed check, and seed
-// inventory -check when keel.yaml names its inventory) of every database, or of -db's, for CI;
-// only -catalog reads a database URL. Without a project file, or with -dsn or -dir, the commands
+// migrate status, seed status, seed plan, seed check and verify against each in file order. keel
+// verify compares the database with its schema manifest (schema: in keel.yaml, written by keel gen
+// -manifest) through keel.Verify, as an application's own binary compares its generated tables.
+// keel check runs every offline check (migrate lint -all, migrate stamp -check, seed check, and
+// seed inventory -check when keel.yaml names its inventory) of every database, or of -db's, for
+// CI; only -catalog reads a database URL, and adds verify. Without a project file, or with -dsn or -dir, the commands
 // run over the migrations the flags name.
 //
 // Every command but gen is keelcli's: in a terminal runs draw live views and keel with no

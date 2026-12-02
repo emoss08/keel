@@ -4064,11 +4064,13 @@ database marked production unless `-yes-production` is given; `reset` refuses it
 A repository with several databases, or with data seeds, describes them in a `keel.yaml` at its
 root instead of passing flags, and the same `keel` runs each by name: `keel -db identity up`,
 `keel up -all`, `keel -db identity logins` (login roles with SCRAM verifiers), `keel seed check
--all`, `keel seed inventory` and, in CI, `keel check` (every database's migration lint, stamp, seed
-files and inventory, with no database URL needed). The file names each database's connection
-(`${NAME}` and `${NAME:-default}` read the environment and an optional env file), migration
-sources, `after`/`ensure` statements, environment mark, tenants, seed and fixture directories,
-login roles and lint rules; its format is in
+-all`, `keel seed inventory`, `keel -db identity verify` (the live catalog against the schema
+manifest, [Verifying the schema](#verifying-the-schema)) and, in CI, `keel check` (every
+database's migration lint, stamp, seed files and inventory, with no database URL needed;
+`-catalog` adds `verify`). The file names each database's connection (`${NAME}` and
+`${NAME:-default}` read the environment and an optional env file), migration sources,
+`after`/`ensure` statements, environment mark, tenants, schema manifest, seed and fixture
+directories, login roles and lint rules; its format is in
 [migrations-and-seeds.md](migrations-and-seeds.md#the-project-file-keelyaml).
 
 The same commands, with seeds, make an application's own database binary: one
@@ -4430,7 +4432,8 @@ when `Apply` returns an error.
 ### Plans and status
 
 `Registry.Plan(ctx, db, opts)` returns what `Apply` would do, without the lock or writes: each seed
-with whether it runs and why.
+with whether it runs and why. `Registry.Fingerprints()` returns every seed's current fingerprint by
+name without a database, for keying work on what the seeds are made of (keeltest's templates).
 
 | Reason | Runs | Meaning |
 |---|---|---|
@@ -4873,9 +4876,34 @@ KEEL_TEST_REQUIRE=1 go test ./...  # fail instead of skipping
 
 The same pattern works for an application:
 
-- In `TestMain` or a `sync.Once`, get a database per test binary from `migrate.Template` (see
-  [Templates](#templates)), with `Prepare` loading reference data, and open the application's
-  `keel.DB` with its real `Config`. Call the returned drop function when the run ends.
+- Give each test a database of its own with `keeltest.Database(t, ctx, opts)` (or
+  `keeltest.Clone`, which returns the DSN, for an application that opens its own pool). The
+  options name the admin DSN, the migrations, the application's real `keel.Config` and a seed
+  plan: any `seed.Registry` (a `seedfile.Set`'s `Registry()`), its `seed.Options` (`System`,
+  `Tenants`, `Environment`) and `Fixtures` to apply fixtures after the reference and once seeds.
+  The first call builds a template database with `migrate.Template` (see [Templates](#templates)):
+  the migrations, then the seeds, under an advisory lock, so concurrent tests in any number of
+  processes build it once. Every call then copies it in milliseconds and drops the copy when the
+  test ends. The template is named for the migrations' fingerprint and every applied seed's
+  fingerprint (`seed.Registry.Fingerprints`), so it is reused across runs until a migration or a
+  seed's inputs, `Version` or `Fingerprint` change, and never reused stale. Superseded templates
+  stay until dropped: their key starts with `keeltest:` (`migrate.Templates`,
+  `migrate.DropTemplate`).
+
+  ```go
+  opts := keeltest.TemplateOptions{
+      Admin:       adminDSN,
+      Migrations:  database.Migrations,
+      Config:      appConfig,
+      Seeds:       seeds.Registry(), // a seedfile.Set
+      SeedOptions: seed.Options{System: systemScope, Environment: seed.Test},
+  }
+  db := keeltest.Database(t, t.Context(), opts)
+  ```
+- Check seeded rows against the domain's own rules with `keeltest.Rows(t, ctx, db, table)`: it
+  returns every row of a generated table (`tenantdb.Organizations`) as its row type, across
+  tenants (a tenant table needs a system scope on `ctx`), in primary key order, so a test calls
+  the model's `Validate` on each row a seed wrote.
 - Give each test its own tenant context. Tenancy keeps tests apart, so they can run with
   `t.Parallel()` against one database.
 - Test system jobs with a system scope, and assert scope errors with `errors.Is`.
@@ -4924,10 +4952,16 @@ type Drift struct {
 | `type` | the field's Go kind cannot hold the column's type (`int16` on `bigint`, `string` on `integer`, `tsvector` on `text`), domains resolved to their base type |
 | `join_table` | a many-to-many join table is missing, or lacks its key columns or the tenant columns its two tables share |
 | `relation_key` | a relation's key column or target table does not exist, or its target was never linked |
+| `constraint` | a constraint or unique index the model's `Constraints` method names does not exist |
+| `default` | a field tagged `default` has a column with no default (no `DEFAULT`, identity, generation expression or domain default) |
+| `enum` | the field's Go type declares constants and its column's enum type (or array element enum type) has other labels: constants the type lacks, labels the Go type does not declare, or both |
+| `foreign_key` | a foreign key on a relation's key columns (with or without the child's tenant columns) refers to another table or other columns than the relation joins |
 
 Computed fields are skipped; `noselect` columns are not checked for NULL; views are checked for
 their columns and types only, since Postgres records no primary key or nullability for them; a
-custom (`sql.Scanner`) type is not type-checked. `Verify` reads the catalog in one statement on a
+custom (`sql.Scanner`) type is not type-checked; a `text` column checked by a `CHECK` is no enum
+type, so its values are not compared. A relation needs no foreign key: only one that exists on its
+key columns and points elsewhere is a drift. `Verify` reads the catalog in a few statements on a
 pool connection of its own, outside any transaction or scope.
 
 The primary use is an integration test on the database the other tests use, built from the
@@ -4946,7 +4980,13 @@ func TestSchemaMatchesModels(t *testing.T) {
 ```
 
 `keelcli` exposes the same check as `verify` for an `App` that sets `Tables: keeltables.All`, with
-plain or `-json` output and exit code 3 on drift, to run against a deployed database.
+plain or `-json` output and exit code 3 on drift, to run against a deployed database. The prebuilt
+`keel` cannot link an application's generated tables, so in project mode `keel verify` compares the
+database with its schema manifest instead (`schema:` in `keel.yaml`, written by
+`keel gen -manifest`): `Manifest.SchemaTables` describes the manifest's tables as `schema.Table`s,
+and the same `keel.Verify` runs over them, so both report the same drifts (constraint names, which
+a manifest does not record, are checked only from generated tables). `keel verify -all` verifies
+every database that has a manifest, and `keel check -catalog` includes it.
 
 `keel.VerifyFuncs(ctx, db, decls...)` does the same for [declared database
 functions](#declared-database-functions): each must exist as a plain function (not a procedure or

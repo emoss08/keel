@@ -591,6 +591,7 @@ func main() {
 | `reset` | development only: recreate the database from the current template, building it first when needed |
 | `template [build / prune]` | templates |
 | `doctor` | connectivity, server version, `plan_cache_mode`, extensions, lock holders, template state, environment mark |
+| `verify` | compare the models with the database through `keel.Verify` (exit 3 on drift): an application binary's generated tables (`App.Tables`), or in project mode the database's schema manifest (`schema:`), which the prebuilt `keel` reads instead of the Go tables it cannot link |
 | `check`, `logins`, `seed check`, `seed inventory` | with a project file: every offline check for CI, provision login roles, check seed files, write the seed inventory ([keelcli/README.md](../keelcli/README.md#the-generic-keel-command)) |
 
 Destructive commands (`reset`, `prune`, `repair`, `baseline`, `squash`) confirm with a Huh prompt that
@@ -602,14 +603,28 @@ names the database and its environment mark, and refuse against a production-mar
 The prebuilt `keel` reads a `keel.yaml` at the root of the repository (found from the working
 directory upward, or named with `-project`) and runs each command against one of its databases
 (`-db name`; a file with one database needs none) or, for `up`, `migrate status`, `seed status`,
-`seed plan` and `seed check`, against every one in file order with `-all`, each database's output
-headed by its name (a `{"database": name}` line with `-json`), stopping at the first that fails.
+`seed plan`, `seed check` and `verify`, against every one in file order with `-all`, each
+database's output headed by its name (a `{"database": name}` line with `-json`), stopping at the
+first that fails or finds problems (`verify -all` passes over a database without `schema`).
 `-dsn` or `-dir` without `-project` turns the file off, and `gen`, `skill`, `analytics` and
 `version` never read it. `keel check` is the one command CI needs: every database's offline checks
 in file order (`migrate lint -all`, `migrate stamp -check` when `stamp` is set, `seed check`, and
 `seed inventory -check` once when `inventory` is set), all run and reported, exit 3 on problems and
 1 when a check could not run. It reads no URL, so CI needs no database secrets; `keel check
--catalog` also checks the seed files against each database's catalog.
+-catalog` also runs `keel verify` for each database with `schema` set and checks the seed files
+against each database's catalog.
+
+`keel verify` compares the live catalog with the database's schema manifest, the same comparison
+an application's `keel.Verify` test makes over its generated tables (`Manifest.SchemaTables`
+feeds it): every table and column the manifest records must exist (tenant columns included), with
+a type the field's Go kind holds and the `sqltype` it declares, nullable only where the field
+holds NULL, a default where the field is tagged `default`, the enum labels of the field's Go
+constants, the primary key's columns, no `GENERATED` column under a field keel writes, join tables
+with their key and tenant columns, the references' key columns and target tables, and no foreign
+key on a reference's columns that points elsewhere. Each difference is a drift with a fix, in plain
+lines or `-json` (`{"tables": n, "drifts": [...]}`); it exits 3 on drift and 1 when the manifest
+cannot be read, such as one written by an older `keel gen`, which names `keel gen -manifest` to
+write it again.
 
 ```yaml
 version: 1                                   # required; the only version
@@ -631,7 +646,7 @@ databases:                                   # required; a name is a letter, the
     allowOutOfOrder: false
     migrationsSchema: public                 # the schema of keel_migrations
     stamp: services/identity/version_gen.go  # migrate stamp's file
-    schema: services/identity/keel.schema.json   # keel gen -manifest's file, which data seeds read
+    schema: services/identity/keel.schema.json   # keel gen -manifest's file, which data seeds and keel verify read
     dump: docker exec pg pg_dump -U app -d {db}  # migrate squash's pg_dump, split on spaces
     parallel: 4                              # seed transactions in flight
     extensions: [pg_trgm, pgcrypto]          # doctor requires them

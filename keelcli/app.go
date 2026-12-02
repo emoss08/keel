@@ -129,8 +129,12 @@ type App struct {
 	// Extensions are the extensions doctor requires.
 	Extensions []string
 	// Tables returns the application's generated tables (keeltables.All()) for the verify
-	// command, which compares them with the database; nil leaves verify out.
+	// command, which compares them with the database. Without it, verify compares the tables of
+	// Manifest instead; without either, there is no verify.
 	Tables func() []*schema.Table
+	// Manifest is the path of the schema manifest keel gen -manifest writes (keel.schema.json),
+	// whose tables verify compares with the database when Tables is nil, read when verify runs.
+	Manifest string
 	// Commands adds the application's own commands, which must not reuse a built-in name.
 	Commands []Command
 	// Flags declares the application's global flags, accepted before or after any command.

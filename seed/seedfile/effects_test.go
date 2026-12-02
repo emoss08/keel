@@ -272,6 +272,11 @@ func TestEffectsLoadRefuses(t *testing.T) {
 			emit("", "{}")(cfg)
 			cfg.Effects[0].Emit.Type = ""
 		}, want: []string{"seedfile: effects[0]: emit has no type"}},
+		{name: "per tenant without the tenant", seeds: seeds, cfg: func(cfg *seedfile.Config) {
+			emit("tenant", `{"businessUnitId": "$tenant.business_unit_id"}`)(cfg)
+			cfg.Effects[0].Tables = []string{"users"}
+			cfg.Contracts = nil
+		}, want: []string{"seedfile: effects[0]: emit per tenant: users has no tenant column organization_id"}},
 		{name: "per and on", seeds: seeds, cfg: func(cfg *seedfile.Config) {
 			emit("tenant", `{"organizationId": "$row.id"}`, "insert")(cfg)
 			cfg.Effects = append(cfg.Effects,
@@ -279,7 +284,6 @@ func TestEffectsLoadRefuses(t *testing.T) {
 				seedfile.Effect{Tables: []string{"organizations"}, Emit: &seedfile.Emit{Type: "x", On: []string{"delete"}}})
 			cfg.Contracts = nil
 		}, want: []string{
-			"seedfile: effects[0]: emit per tenant: organizations has no tenant column organization_id",
 			"seedfile: effects[0]: emit per tenant: on applies to per-row events",
 			at + `payload /organizationId: "$row.id": an event per tenant has no row; use $tenant and $event values`,
 			`seedfile: effects[1]: emit per "batch": events are per row or per tenant`,
@@ -381,4 +385,62 @@ func TestEffectsOnInsertOnly(t *testing.T) {
 	equal(t, "events", query(t, db, `SELECT type, payload->>'active', payload->>'seen' ~ '^[0-9]+$'
 		FROM outbox_events ORDER BY 3`),
 		[]string{"t|true|false", "t|true|true"})
+}
+
+// tenantOutbox is an outbox scoped by tenant, as an application whose outbox has row-level
+// security keeps it.
+const tenantOutbox = `CREATE TABLE tenant_outbox (
+    id varchar(100) PRIMARY KEY,
+    organization_id varchar(100) NOT NULL,
+    business_unit_id varchar(100) NOT NULL,
+    type text NOT NULL,
+    payload jsonb NOT NULL
+)`
+
+func TestEffectsFillTheOutboxTenant(t *testing.T) {
+	db := newDB(t)
+	if _, err := keel.Exec(t.Context(), db, tenantOutbox); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config(t, files("tenants.yaml", tenantsSeed, "roles.yaml", twoRoles), nil)
+	effectsConfig(&cfg)
+	cfg.Outbox.Table = "tenant_outbox"
+	cfg.Contracts = files("app.organization.changed.v1.json", orgChanged, "app.access.changed.v1.json",
+		accessChanged, "app.tenant.created.v1.json", `{"type": "object"}`)
+	cfg.Effects = append(cfg.Effects, seedfile.Effect{Tables: []string{"organizations"},
+		Emit: &seedfile.Emit{Type: "app.tenant.created.v1", Per: "tenant",
+			Payload: json.RawMessage(`{"organizationId": "$tenant.organization_id"}`)}})
+	apply(t, db, mustLoad(t, cfg), seed.Options{})
+	org := keel.DerivedID("org_", "organizations/trenova-logistics")
+	org2 := keel.DerivedID("org_", "organizations/trenova-transportation")
+	bu := keel.DerivedID("bu_", "business_units/default")
+	equal(t, "every event carries its tenant", query(t, db, `SELECT type, organization_id, business_unit_id,
+		coalesce(payload->>'organizationId', '') = organization_id FROM tenant_outbox ORDER BY type, organization_id`),
+		[]string{
+			"app.access.changed.v1|" + org + "|" + bu + "|true",
+			"app.organization.changed.v1|" + min(org, org2) + "|" + bu + "|true",
+			"app.organization.changed.v1|" + max(org, org2) + "|" + bu + "|true",
+			"app.tenant.created.v1|" + min(org, org2) + "|" + bu + "|true",
+			"app.tenant.created.v1|" + max(org, org2) + "|" + bu + "|true",
+		})
+}
+
+func TestEffectsRefuseRowEventsWithoutTheOutboxTenant(t *testing.T) {
+	db := newDB(t)
+	if _, err := keel.Exec(t.Context(), db, tenantOutbox); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config(t, files("tenants.yaml", tenantsSeed), nil)
+	effectsConfig(&cfg)
+	cfg.Outbox.Table = "tenant_outbox"
+	cfg.Contracts = nil
+	cfg.Effects = []seedfile.Effect{{Tables: []string{"business_units"},
+		Emit: &seedfile.Emit{Type: "app.unit.changed.v1", Payload: json.RawMessage(`{"id": "$row.id"}`)}}}
+	err := applyErr(t, db, mustLoad(t, cfg))
+	want := "business_units has no tenant column organization_id, which the events its rows emit need: " +
+		"the outbox tenant_outbox is scoped by tenant"
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("err = %v, want it to contain %q", err, want)
+	}
+	equal(t, "nothing written", query(t, db, `SELECT count(*) FROM tenant_outbox`), []string{"0"})
 }

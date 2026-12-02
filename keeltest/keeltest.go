@@ -1,5 +1,7 @@
 // Package keeltest holds test helpers for code that builds statements with keel: golden snapshots
-// of rendered statements, and plan assertions that an index serves a query.
+// of rendered statements, plan assertions that an index serves a query, a database per test cloned
+// from a template of migrations and seeds (Database, Clone), seeded rows read as their row type
+// for domain validation (Rows), and a check that reference seeds converge (Idempotent).
 package keeltest
 
 import (

@@ -34,6 +34,9 @@ type catTable struct {
 	pk     []string
 }
 
+// has reports whether t has column col.
+func (t *catTable) has(col string) bool { return t.byName[col] != nil }
+
 // selectCatalog describes the columns of the tables named (quoted) in $1. A column's type is
 // numeric or a date when its base type (a domain's) is; textEq marks types without equality
 // (json, xml, geometry), compared as text.

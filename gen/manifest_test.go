@@ -28,6 +28,8 @@ type Account struct {
 	Version        int64       ~keel:"version,version"~
 	CreatedAt      int64       ~keel:"created_at,autocreate"~
 	UpdatedAt      int64       ~keel:"updated_at,autoupdate"~
+	Rank           int64       ~keel:"rank,readonly,noselect"~
+	Score          *int64      ~keel:"score,default"~
 	Notes          []*Note     ~keel:"many:account_id"~
 }
 
@@ -38,11 +40,12 @@ type Note struct {
 	OrganizationID string   ~keel:"organization_id,pk,tenant"~
 	AccountID      string   ~keel:"account_id"~
 	Account        *Account ~keel:"belongs:account_id"~
+	Watchers       []*Account ~keel:"m2m:note_watchers.note_id.account_id"~
 }
 `
 
 const manifestGolden = `{
-  "version": 1,
+  "version": 2,
   "tables": [
     {
       "name": "accounts",
@@ -58,15 +61,21 @@ const manifestGolden = `{
       "columns": [
         {
           "name": "id",
+          "field": "ID",
+          "kind": "string",
           "type": "text",
           "autoId": true
         },
         {
           "name": "organization_id",
+          "field": "OrganizationID",
+          "kind": "string",
           "type": "text"
         },
         {
           "name": "status",
+          "field": "Status",
+          "kind": "string",
           "type": "text",
           "enum": [
             "Active",
@@ -75,36 +84,66 @@ const manifestGolden = `{
         },
         {
           "name": "meta",
+          "field": "Meta",
+          "kind": "json",
           "type": "jsonb",
           "json": true
         },
         {
           "name": "token",
+          "field": "Token",
           "type": "uuid"
         },
         {
           "name": "code",
-          "type": "citext"
+          "field": "Code",
+          "kind": "string",
+          "type": "citext",
+          "declared": true
         },
         {
           "name": "seen",
+          "field": "Seen",
+          "kind": "time",
           "type": "timestamptz",
           "nullable": true
         },
         {
           "name": "version",
+          "field": "Version",
+          "kind": "int64",
           "type": "bigint",
           "version": true
         },
         {
           "name": "created_at",
+          "field": "CreatedAt",
+          "kind": "int64",
           "type": "bigint",
           "createdAt": true
         },
         {
           "name": "updated_at",
+          "field": "UpdatedAt",
+          "kind": "int64",
           "type": "bigint",
           "updatedAt": true
+        },
+        {
+          "name": "rank",
+          "field": "Rank",
+          "kind": "int64",
+          "type": "bigint",
+          "readOnly": true,
+          "noSelect": true
+        },
+        {
+          "name": "score",
+          "field": "Score",
+          "kind": "int64",
+          "type": "bigint",
+          "nullable": true,
+          "default": true
         }
       ]
     },
@@ -121,14 +160,20 @@ const manifestGolden = `{
       "columns": [
         {
           "name": "id",
+          "field": "ID",
+          "kind": "string",
           "type": "text"
         },
         {
           "name": "organization_id",
+          "field": "OrganizationID",
+          "kind": "string",
           "type": "text"
         },
         {
           "name": "account_id",
+          "field": "AccountID",
+          "kind": "string",
           "type": "text"
         }
       ],
@@ -140,6 +185,25 @@ const manifestGolden = `{
           "table": "accounts",
           "toColumns": [
             "id"
+          ]
+        }
+      ],
+      "joins": [
+        {
+          "field": "Watchers",
+          "columns": [
+            "id"
+          ],
+          "table": "accounts",
+          "toColumns": [
+            "id"
+          ],
+          "joinTable": "note_watchers",
+          "joinColumns": [
+            "note_id"
+          ],
+          "joinToColumns": [
+            "account_id"
           ]
         }
       ]
@@ -175,7 +239,7 @@ func TestGenerateManifest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(m.Tables) != 2 || m.Tables[1].References[0].Table != "accounts" {
+	if len(m.Tables) != 2 || m.Tables[1].References[0].Table != "accounts" || m.Tables[1].Joins[0].Field != "Watchers" {
 		t.Fatalf("read back %+v", m)
 	}
 	if _, err := Write(files); err != nil {

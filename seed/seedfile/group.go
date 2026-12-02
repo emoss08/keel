@@ -119,8 +119,9 @@ func (w *writer) newGroup(b *block, ct *catTable, r *row) (*group, error) {
 		g.names[i] = append(append([]byte{','}, appendString(nil, c.name)...), ':')
 	}
 	g.emit = len(w.set.fx.rows[b.table]) > 0
-	g.touch = len(w.set.fx.byTable[b.table]) > 0
-	g.sql = g.merge(ct, written, w.set.cfg.Tenants.Columns)
+	src, missing := tenantSource(w.set.cfg.Tenants, b.table, ct.has)
+	g.touch = (g.emit || len(w.set.fx.byTable[b.table]) > 0) && missing == "" && len(src) > 0
+	g.sql = g.merge(ct, written, src)
 	return g, nil
 }
 
@@ -244,7 +245,7 @@ func infoField(info *table, f func(*table) string) string {
 }
 
 // tenantTuple returns the expression a statement returns a written row's (aliased alias) tenant
-// with: its tenant column values as text. checkTables made sure ct has every column.
+// with: the values of cols (its tenantSource) as text.
 func tenantTuple(alias string, cols []string, ct *catTable) string {
 	parts := make([]string, len(cols))
 	for i, c := range cols {

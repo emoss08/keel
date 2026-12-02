@@ -202,7 +202,7 @@ databases:
     environment: ${APP_ENV:-development}    # up marks the database; a mismatch refuses
     migrations: [{name: app, path: migrations, create: true}]   # create: where migrate create writes
     after: ["SELECT app_rls.reconcile()"]
-    schema: keel.schema.json                # keel gen -manifest writes it; data seeds read it
+    schema: keel.schema.json                # keel gen -manifest writes it; data seeds and keel verify read it
     tenants: {columns: [organization_id], list: SELECT id, name FROM organizations ORDER BY id}
     seeds: seeds                            # reference and once seed files
     fixtures: fixtures                      # development and test only
@@ -212,10 +212,17 @@ databases:
 
 ```sh
 keel -db app up                    # -db may be left out when the file has one database
-keel up -all                       # every database in file order (also migrate status, seed status/plan/check)
+keel up -all                       # every database in file order (also migrate status, seed status/plan/check, verify)
 keel -db app logins                # login roles with SCRAM verifiers, grants and revokes
 keel seed check -all               # seed files, and the catalog of each reachable database
 keel seed inventory                # to the file's inventory
+keel -db app verify                # the live catalog against the schema manifest; exit 3 on drift
 keel check                         # CI: lint, stamp, seed files and inventory of every database; no URL read
-keel check -catalog                # and the seed files against each database's catalog
+keel check -catalog                # and verify, and the seed files against each database's catalog
 ```
+
+`keel verify` runs `keel.Verify` over the manifest's tables (`Manifest.SchemaTables`), so it
+reports what a `keel.Verify` test does over `keeltables.All()`: missing tables and columns, types
+and declared `sqltype`s, nullability, `default` fields without a column default, enum labels,
+primary keys, join tables, relation keys and foreign keys that point elsewhere. A manifest from an
+older `keel gen` is refused (exit 1) until `keel gen -manifest` writes it again.
