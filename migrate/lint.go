@@ -599,3 +599,221 @@ func columnType(a sqlStmt) string {
 	}
 	return a.toks[i+1].upper
 }
+
+// The names of the rules RequireAfter, RerunSafeIndexes and TenantPolicies return, for
+// --keel:lint_ignore.
+const (
+	RuleRequireAfter     = "after-automatic"
+	RuleRerunSafeIndexes = "notx-idempotent"
+	RuleTenantPolicies   = "tenant-rls"
+)
+
+// RequireAfter returns a rule for a migrator that runs statements after every run (Options.After,
+// Options.Ensure): it flags a migration statement that repeats one of them, since the migrator
+// already runs it once the migration is applied, and a copy in each migration is one more place to
+// forget it. Statements compare by their words, ignoring case, spacing, comments and the contents
+// of literals, so "select app.reconcile( );" repeats "SELECT app.reconcile()".
+func RequireAfter(statements ...string) LintRule {
+	var want []afterStatement
+	for _, s := range statements {
+		stmts := parseSQL(Migration{SQL: s}).stmts
+		for _, st := range stmts {
+			text := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(s), ";"))
+			if len(stmts) > 1 {
+				last := st.toks[len(st.toks)-1]
+				text = s[st.toks[0].off : last.off+len(last.text)]
+			}
+			want = append(want, afterStatement{text: text, words: words(st)})
+		}
+	}
+	return LintRule{Name: RuleRequireAfter, Check: func(m Migration) []Finding {
+		if len(want) == 0 {
+			return nil
+		}
+		ms := parseSQL(m)
+		var out []Finding
+		for _, st := range ms.stmts {
+			ws := words(st)
+			i := slices.IndexFunc(want, func(a afterStatement) bool { return slices.Equal(a.words, ws) })
+			if i < 0 {
+				continue
+			}
+			out = append(out, ms.finding(st.toks[0], SeverityWarning,
+				"the migrator runs %s after every run that applies a migration; drop it from the migration", want[i].text))
+		}
+		return out
+	}}
+}
+
+// afterStatement is a statement the migrator runs after every run, as written and as words.
+type afterStatement struct {
+	text  string
+	words []string
+}
+
+// words returns a statement's tokens in upper case.
+func words(st sqlStmt) []string {
+	out := make([]string, len(st.toks))
+	for i, t := range st.toks {
+		out[i] = t.upper
+	}
+	return out
+}
+
+// RerunSafeIndexes returns a rule for --keel:notx migrations, which run without a transaction:
+// one that fails part-way keeps the statements before the failure and runs again from its start,
+// so it flags CREATE INDEX CONCURRENTLY without IF NOT EXISTS and DROP INDEX CONCURRENTLY without
+// IF EXISTS, which fail the second time. (A build that failed leaves its index INVALID, and IF NOT
+// EXISTS keeps that index: drop it with DROP INDEX CONCURRENTLY IF EXISTS before building it again.)
+func RerunSafeIndexes() LintRule {
+	return LintRule{Name: RuleRerunSafeIndexes, Check: checkRerunSafeIndexes}
+}
+
+// checkRerunSafeIndexes flags index statements of a notx migration that fail when run again.
+func checkRerunSafeIndexes(m Migration) []Finding {
+	if !m.Directives.NoTx {
+		return nil
+	}
+	ms := parseSQL(m)
+	var out []Finding
+	for _, st := range ms.stmts {
+		at := 1
+		if st.is(1, "UNIQUE") {
+			at = 2
+		}
+		want := ""
+		switch {
+		case st.is(0, "CREATE") && st.is(at, "INDEX", "CONCURRENTLY") && !st.is(at+2, "IF", "NOT", "EXISTS"):
+			want = "CREATE INDEX CONCURRENTLY IF NOT EXISTS <name>"
+		case st.is(0, "DROP", "INDEX", "CONCURRENTLY") && !st.is(3, "IF", "EXISTS"):
+			want = "DROP INDEX CONCURRENTLY IF EXISTS"
+		default:
+			continue
+		}
+		out = append(out, ms.finding(st.toks[0], SeverityError,
+			"a notx migration that fails part-way keeps the statements before the failure and runs again from its start; write %s so running it again succeeds", want))
+	}
+	return out
+}
+
+// TenantPolicies returns a rule for databases whose row-level security policies are created from
+// the tenant columns by a statement the migrator runs after every run (a reconcile function in
+// Options.After): it flags a CREATE TABLE that lacks one of columns, which that statement cannot
+// protect, unless the same migration creates a policy on the table. Mark a table without tenant
+// data --keel:lint_ignore tenant-rls. Temporary tables, and tables copied with LIKE, are not
+// checked.
+func TenantPolicies(columns ...string) LintRule {
+	want := make([]string, len(columns))
+	for i, c := range columns {
+		want[i] = tableName(c)
+	}
+	return LintRule{Name: RuleTenantPolicies, Check: func(m Migration) []Finding {
+		if len(want) == 0 {
+			return nil
+		}
+		ms := parseSQL(m)
+		policies := map[string]bool{}
+		for _, st := range ms.stmts {
+			if table, ok := policyTable(st); ok {
+				policies[table] = true
+			}
+		}
+		var out []Finding
+		for _, st := range ms.stmts {
+			table, cols, ok := tableColumns(st)
+			if !ok || policies[tableName(table)] {
+				continue
+			}
+			var missing []string
+			for _, c := range want {
+				if !slices.Contains(cols, c) {
+					missing = append(missing, c)
+				}
+			}
+			if len(missing) == 0 {
+				continue
+			}
+			out = append(out, ms.finding(st.toks[0], SeverityError,
+				"%s has no %s column, so the statements the migrator runs after every run cannot protect it: create its row-level security policies in this migration, or mark a table without tenant data --keel:lint_ignore %s",
+				table, strings.Join(missing, " or "), RuleTenantPolicies))
+		}
+		return out
+	}}
+}
+
+// policyTable returns the table a CREATE POLICY statement protects.
+func policyTable(st sqlStmt) (string, bool) {
+	if !st.is(0, "CREATE", "POLICY") {
+		return "", false
+	}
+	on := st.find(2, "ON")
+	if on < 0 {
+		return "", false
+	}
+	t := on + 1
+	if st.is(t, "ONLY") {
+		t++
+	}
+	if t >= len(st.toks) {
+		return "", false
+	}
+	return tableName(st.toks[t].text), true
+}
+
+// tableColumns returns the table and column names of a CREATE [UNLOGGED] TABLE statement that lists
+// its columns. A temporary table, a partition, CREATE TABLE … AS and a table copying another's
+// columns with LIKE report false.
+func tableColumns(st sqlStmt) (string, []string, bool) {
+	if !st.is(0, "CREATE") {
+		return "", nil, false
+	}
+	i := 1
+	if st.is(i, "UNLOGGED") {
+		i++
+	}
+	if !st.is(i, "TABLE") {
+		return "", nil, false
+	}
+	i++
+	if st.is(i, "IF", "NOT", "EXISTS") {
+		i += 3
+	}
+	if i+1 >= len(st.toks) || st.toks[i+1].text != "(" {
+		return "", nil, false
+	}
+	table := st.toks[i].text
+	var cols []string
+	depth, start := 0, true
+	for _, t := range st.toks[i+1:] {
+		switch t.text {
+		case "(":
+			depth++
+			if depth == 1 {
+				start = true
+				continue
+			}
+		case ")":
+			depth--
+			if depth == 0 {
+				return table, cols, true
+			}
+		case ",":
+			if depth == 1 {
+				start = true
+				continue
+			}
+		}
+		if !start || depth != 1 {
+			continue
+		}
+		start = false
+		switch t.upper {
+		case "LIKE":
+			return "", nil, false
+		case "CONSTRAINT", "PRIMARY", "UNIQUE", "CHECK", "FOREIGN", "EXCLUDE":
+		default:
+			cols = append(cols, tableName(t.text))
+		}
+	}
+	return table, cols, true
+}

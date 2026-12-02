@@ -120,6 +120,50 @@ var Plants = Seeds.Add(seed.Seed{
 - `After: []*seed.Seed{Plants}` orders seeds. Readers (`seed.YAML`, `JSON`, `CSV`, `CSVEach`) only
   read declared `Inputs`. `r.Rand()` is deterministic.
 - Apply: `Seeds.Apply(ctx, db, seed.Options{Environment: seed.Production, System: withSystem, Tenants: tenants.All})`.
+- `seed.Once` is a backfill that runs once everywhere (never again, even forced); a fixture or once
+  seed changed since it ran shows as `drifted` in `seed status`.
+- Report changes with `r.Changed(inserted, updated, deleted)` and `r.Change(seed.Change{...})`:
+  `keel_seed_runs` (`seed history`), `seed plan -diff` (a rolled back run, `Options.Rollback`) and
+  `keeltest.Idempotent` read them.
+- Many tenants: `RunTenants func(ctx, r, []seed.Tenant) error` on a `PerTenant` seed writes a batch
+  (`Options.TenantBatch`, default 500; `Tenant.Values` holds the tenant column values) in one
+  transaction. `up -tenants=defer` (`SkipTenants`) leaves per-tenant work for a worker's
+  `seed apply -tenants-only` (`OnlyTenants`).
+- A tenant created at run time: `seed.ApplyTenant(ctx, db, registry, tenant, opts)` in the
+  creating transaction; `seed.ErrNotReady` until the seeds were applied once.
+
+### Data seeds (keel/seed/seedfile)
+
+Seeds as YAML: every `*.yaml` at the root of the seeds directory (reference, once) or the fixtures
+directory (fixture) is one seed. `seedfile.Load(cfg)` reports every problem at file:line:col;
+`set.CheckCatalog(ctx, db)` checks a live catalog without writing; `set.Registry()` is a
+`seed.Registry`. Full format: guide.md "Data seeds".
+
+```yaml
+kind: reference
+tables:
+  - table: organizations
+    tenant: business_units/default      # tenant root row; tenant columns are never written
+    rows:
+      - key: acme                       # ID = keel.DerivedID("org_", "organizations/acme")
+        name: Acme
+        state_id: !lookup us_states abbreviation=CA
+  - table: roles
+    forEach: [organizations/acme]
+    rows:
+      - key: admin
+        name: Admin
+        members:                        # child rows; role_assignments.role_id = this row's ID
+          via: role_assignments.role_id
+          rows: [{user_id: !ref users/admin}]
+```
+
+- Tags: `!ref [db:]table/key`, `!lookup`, `!now`/`!date`/`!ago`/`!in` (typed by column),
+  `!include`, `!csv`/`!json` (paths stay inside the seed's directory), `!seq`, `!fake`, `!pick`,
+  and fixtures-only `!hash argon2id` and `!env`.
+- `sync`: `own` (reference default: deletes rows it no longer lists), `upsert`, `insert` (default
+  otherwise). `perTenant: true` writes the rows for every tenant.
+- Needs PostgreSQL 17+.
 
 ## keelcli
 
@@ -141,3 +185,37 @@ func main() {
 
 It provides `up`, `migrate …`, `seed …`, `template`, `reset`, `doctor`, `verify`, `plans` and an
 interactive console. Destructive commands need `-yes` (and `-yes-production` on production).
+
+### The project file (prebuilt `keel`)
+
+A repository can skip the binary: a `keel.yaml` at its root describes every database, and the
+prebuilt `keel` runs it (`go tool keel`). Paths are relative to the file; strings read the
+environment as `${NAME}` / `${NAME:-default}` (`$$` is a literal `$`).
+
+```yaml
+version: 1
+inventory: docs/seeds.md                    # keel seed inventory writes it; keel check compares it
+databases:
+  app:
+    url: postgres://${DB_USER}:${DB_PASSWORD}@${DB_HOST:-localhost}/app
+    envFile: dev/app.env                    # read when present; the process environment wins
+    environment: ${APP_ENV:-development}    # up marks the database; a mismatch refuses
+    migrations: [{name: app, path: migrations, create: true}]   # create: where migrate create writes
+    after: ["SELECT app_rls.reconcile()"]
+    schema: keel.schema.json                # keel gen -manifest writes it; data seeds read it
+    tenants: {columns: [organization_id], list: SELECT id, name FROM organizations ORDER BY id}
+    seeds: seeds                            # reference and once seed files
+    fixtures: fixtures                      # development and test only
+    logins: [{user: "${APP_USER}", password: "${APP_PASSWORD}", grant: app_tenant}]
+    lint: {requireAfter: true, tenantPolicies: true, rerunSafeIndexes: true}
+```
+
+```sh
+keel -db app up                    # -db may be left out when the file has one database
+keel up -all                       # every database in file order (also migrate status, seed status/plan/check)
+keel -db app logins                # login roles with SCRAM verifiers, grants and revokes
+keel seed check -all               # seed files, and the catalog of each reachable database
+keel seed inventory                # to the file's inventory
+keel check                         # CI: lint, stamp, seed files and inventory of every database; no URL read
+keel check -catalog                # and the seed files against each database's catalog
+```

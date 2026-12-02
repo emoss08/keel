@@ -80,14 +80,17 @@ keelcli.Main(keelcli.App{
 | `Config` | the database configuration, called on first use |
 | `Migrations` | the migrations; when it is the zero `Set` they are read from `Dirs`, again on every call |
 | `Migrate` | the migrator's options: `After`, `LockTimeout`, `Retries`, `Schema`, `AllowOutOfOrder` |
-| `Dirs` | the sources' directories on disk: `migrate create` writes into the first (or `-source name`), `migrate squash` rewrites them |
+| `Dirs` | the sources' directories on disk: `migrate create` writes into `-source name`, else `CreateSource`, else the only one (with several and neither it refuses, naming them), and `migrate squash` rewrites them |
+| `CreateSource` | the source `migrate create` writes into without `-source` |
 | `Stamp` | the schema version file `migrate stamp` writes, default `schema/version_gen.go`; its package is the one the Go files beside it declare, or the directory's name |
 | `Dump` | the pg_dump command `migrate squash` runs, default `pg_dump`; `{db}` and `{dsn}` name the scratch database, so `docker exec <container> pg_dump -U <user> -d {db}` uses the server's own pg_dump, which must match its major version |
 | `Lint` | the application's lint rules, run after the built-in ones |
 | `Seeds`, `Tenants`, `System`, `Parallel` | the seeds and the `seed.Options` every run uses; without `Seeds` there are no seed commands and the console has no Seeds tab |
+| `Environment` | the environment `up` marks the database with and refuses another mark against; `up -env` may only repeat it (another value is a usage error naming both), empty marks nothing. When it is production, destructive commands refuse the database as production whatever its mark says |
+| `Revision` | the repository revision recorded with every seed run (`keel_seed_runs`), beside `Version` |
 | `Extensions` | the extensions `doctor` requires |
 | `Tables` | the application's generated tables (`keeltables.All`), which `verify` compares with the database; without it there is no `verify` |
-| `Commands` | the application's own commands |
+| `Commands` | the application's own commands; a two-word name (`seed check`) joins the group its first word names, and an application command needs no migrations |
 | `Flags`, `Setup` | global flags of the application and the hook that finishes the `App` from them once the command line is parsed (the `keel` command uses them for `-dsn` and `-dir`) |
 | `Engines` | replaces any engine keelcli would build, as the tests and the demo do with package `fake` |
 
@@ -126,7 +129,11 @@ An application command returns `keelcli.Usagef(...)` for a usage error (exit 2) 
 wraps `keelcli.ErrProblems` when a check found problems (exit 3); `Env.Confirm` applies the same
 production guard and prompt as the built-in destructive commands. A `Config` that has no connection
 to offer returns an error wrapping `keelcli.ErrNoDatabase`, which commands that can work without one
-honour (`migrate lint` then lints every migration).
+honour (`migrate lint` then lints every migration). `Env.Run(ctx, app, args...)` runs a command
+line of another `App` on the command's streams with its output flags and returns the exit code, so a
+command that checks several things runs keelcli's own (`keel check` runs `migrate lint -all` and
+`migrate stamp -check` this way). An error whose message starts with `keelcli:` or the App's name
+is printed as it is; any other gets a `keelcli:` prefix.
 
 `App.Run(ctx, args, stdin, stdout, stderr)` returns the exit code instead of exiting, for tests and
 embedding. `Main` cancels the running command on SIGINT or SIGTERM, so a Kubernetes Job that is
@@ -135,8 +142,52 @@ second signal kills the process.
 
 ### The generic `keel` command
 
-`keel` is a keelcli binary too, for applications without seeds: every command but `gen` is
-keelcli's, over the migrations its flags name. `keel` with no arguments in a terminal opens the
+`keel` is a keelcli binary too: every command but `gen`, `skill` and `analytics` is keelcli's. It
+runs two ways.
+
+**With a project file.** When the working directory or a directory above it holds a `keel.yaml`
+(or `-project path` names one, or its directory), every command runs against a database of that
+file: `keel -db identity up`. `project.App` builds the `App` from the database's section: the
+connection (`url`, read when a command first needs it, so `migrate create` and `migrate lint` work
+without its variables), the migration sources, `after`/`ensure`, the migrator options, the stamp
+file, the dump command, the lint rules the file switches on, the environment `up` marks the
+database with, the tenants (`tenants.list`) and the data seeds (package `seed/seedfile`: the
+`seeds` directory always, the `fixtures` directory only when the environment is development or
+test). The seed history records keel's version and the project's `git rev-parse HEAD`.
+
+```sh
+keel -db identity up                     # migrate, then apply seeds; marks the database with environment
+keel up -all                             # every database in file order, each headed "== name ==", stopping at the first failure
+keel migrate status -all -json           # a {"database": name} line before each database's documents
+keel -db identity migrate create add_holds
+keel -db identity logins                 # create or update the login roles, passwords as SCRAM verifiers
+keel seed check -all                     # the seed files, and each reachable database's catalog
+keel seed inventory                      # a Markdown table of every database's seeds, to keel.yaml's inventory
+keel check                               # CI: every offline check of every database; no URL is read
+keel check -catalog                      # and the seed files against each database's catalog
+```
+
+`-db name` chooses the database; a file with one database needs none, and `help` and the
+console take the first when none is named. `-all` runs `up`,
+`migrate status`, `seed status`, `seed plan` and `seed check` against every database in file order
+and stops at the first that fails (`migrate lint -all` keeps its own meaning). `migrate create`
+writes into the source marked `create: true`, or the only one; `seed inventory` covers every
+database and needs no `-db`. `gen`, `skill`,
+`analytics` and `version` never read the project, so `keel gen -manifest` runs while a stale
+manifest keeps the seeds from loading. The file's format is in
+[docs/migrations-and-seeds.md](../docs/migrations-and-seeds.md#the-project-file-keelyaml).
+
+The project's own commands:
+
+| Command | Does |
+|---|---|
+| `logins` | creates each `logins` role of the database, or brings an existing one back to a plain login (no SUPERUSER, CREATEDB, CREATEROLE, REPLICATION or BYPASSRLS) with the new password, then grants `grant` and revokes `revoke`, all in one transaction. The password is sent as a SCRAM-SHA-256 verifier computed by keel, so it never reaches the server or its logs. Two logins, or a login and the URL's user, may not share a name. Run it as the migrator with CREATEROLE; it is safe to run again |
+| `seed check` | loads the seed and fixture files as `up` would, against the schema manifest, and checks them against the database's catalog when it is reachable (saying why it was not otherwise); exits 3 on problems |
+| `seed inventory [-out path] [-check]` | writes a Markdown section per database with a row per seed (reference, once and fixture): name, kind, per tenant, tables, description, to `-out` or the file's `inventory`. `-check` exits 3 when the file differs |
+| `check [-catalog]` | for CI, every database in file order (each headed like `-all`) or `-db`'s: `migrate lint -all`, `migrate stamp -check` when `stamp` is set, `seed check` without opening the database, and once per run `seed inventory -check` when `inventory` is set. Every check runs and reports; exits 1 when one could not run, else 3 when one found problems. It reads no URL, so CI needs no database secrets; `-catalog` also checks the seed files against each database's catalog, and a database it cannot reach is a failure |
+
+**Without a project file**, or with `-dsn` or `-dir` given, `keel` runs over the migrations its
+flags name, for applications without seeds. `keel` with no arguments in a terminal opens the
 console with migrations, templates, lint and doctor:
 
 ```sh
@@ -183,6 +234,8 @@ type seedport.Engine interface {
 	Status(ctx) ([]Status, error)                      // Reader
 	Plan(ctx, PlanOptions) ([]PlanItem, error)         // Planner
 	Apply(ctx, ApplyOptions, Observer) error           // Applier
+	Diff(ctx, PlanOptions) ([]Result, error)           // Differ: a rolled back run
+	History(ctx, name, limit) ([]HistoryEntry, error)  // Historian
 	Prune(ctx) ([]Status, error)                       // Pruner
 	Environment(ctx) (Environment, error)              // Environments
 	MarkEnvironment(ctx, Environment) error
@@ -210,7 +263,7 @@ adapters translate (each rule is tested in `internal/adapt`):
 | `After` reports a statement once it finished, with its duration | before each statement, with its SQL |
 | `Retry` with a nil `Migration` retries the After statements | the same |
 | one `Planned` per seed, numbered from 1 | one event holding the plan |
-| `TenantStart`/`TenantEnd` carry the seed's rows and tenants applied so far | the tenant's own rows, failures counted as done |
+| `TenantStart`/`TenantEnd` carry the seed's rows, inserted, updated and deleted rows and tenants applied so far | the tenant's (or batch's) own counts, failures counted as done |
 | seed `RunEnd.Total` is the seeds applied | unset |
 
 A seed run reports waiting for its lock before its plan, since it plans once it holds the lock.
@@ -225,7 +278,7 @@ database), and the application's own. A command's flags may follow its arguments
 | Command | Does |
 |---|---|
 | (none) | opens the console in a terminal; prints help and exits 2 otherwise |
-| `up [-to version] [-dry-run] [-env name]` | migrate, then apply seeds: the deploy step. `-env` (production, staging, development or test) marks an unmarked database and refuses one marked otherwise; `-to` stops after a version and skips seeds; `-dry-run` prints the plan with its SQL and the seed plan |
+| `up [-to version] [-dry-run] [-env name] [-tenants apply\|defer]` | migrate, then apply seeds: the deploy step. `-env` (production, staging, development or test; default `App.Environment`, which it may not contradict) marks an unmarked database and refuses one marked otherwise, also on a dry run, which marks nothing; `-to` stops after a version and skips seeds; `-dry-run` prints the plan with its SQL and the seed plan; `-tenants=defer` leaves the tenants of per-tenant seeds (and the seeds after them) pending for `seed apply -tenants-only`, so a deploy over thousands of tenants hands them to a worker |
 | `migrate up [-to version] [-dry-run]` | apply pending migrations |
 | `migrate plan [-to version]` | what `migrate up` would do |
 | `migrate status` | every migration with its state: applied, pending, changed, repeatable-due, missing |
@@ -237,9 +290,10 @@ database), and the application's own. A command's flags may follow its arguments
 | `migrate lint [-all]` | lint pending migrations, or all of them (also without a database); exits 3 on an error finding |
 | `migrate baseline <version>` | record migrations up to version as applied (confirms) |
 | `migrate repair <version>` | accept the current checksum of a changed migration (confirms) |
-| `seed apply [-force] [-dry-run] [names...]` | apply seeds that changed, or the named ones with their dependencies |
-| `seed plan [-force] [names...]` | which seeds would run and why |
-| `seed status` | seeds with state, reason, rows and tenants |
+| `seed apply [-force] [-dry-run] [-tenants-only] [names...]` | apply seeds that changed, or the named ones with their dependencies; `-tenants-only` applies only per-tenant seeds, draining what `up -tenants=defer` left |
+| `seed plan [-force] [-diff] [names...]` | which seeds would run and why; `-diff` runs them, rolls each back and lists what each would change (below) |
+| `seed status` | seeds with state (applied, due, partial, drifted, orphaned), reason, rows and tenants; a fixture or once seed changed since it ran is `drifted` and does not run again |
+| `seed history [-limit n] [name]` | recorded seed runs, newest first (default 50): start, outcome, duration, `+inserted ~updated -deleted`, tenants, revision and the error of a failed run |
 | `seed prune` | delete records of seeds no longer registered (confirms) |
 | `reset [-admin dsn]` | recreate the database from the current template, building it first, keeping the environment mark (confirms; never on production) |
 | `template` / `template build` / `template prune` | list, build (migrations and reference seeds), or drop the application's stale templates (prune confirms); each takes `-admin` |
@@ -248,6 +302,26 @@ database), and the application's own. A command's flags may follow its arguments
 | `plans -shapes file [-seq-scan-rows n] [-max-cost c] [-sort-limit]` | the plan guard: `EXPLAIN (GENERIC_PLAN, VERBOSE, FORMAT JSON)` (PostgreSQL 16) of every statement shape in the file `keel.RecordShapesFile` wrote (`-` reads stdin), on one connection of its own outside transactions; flags sequential scans of relations whose `reltuples` exceed `-seq-scan-rows` (default 10000, `-1` flags every one), plans whose total cost exceeds `-max-cost` (default 0, no limit) and, with `-sort-limit`, a `Sort` under a `Limit` over a relation above the same `-seq-scan-rows` threshold; a shape EXPLAIN cannot plan is listed with its error and does not fail the run; exits 3 on any finding. Present whenever the App has a `Config` |
 | `version` | the binary's name and version |
 | `help [command]` | help for a command |
+
+`seed plan -diff` prints a block per seed that would run, then a summary; nothing is recorded:
+
+```
+hazmat_references  reference  input changed (data/hazmat.yaml)
+  17 inserted, 2 updated, 1 deleted
+  + hazmat_references/UN3549
+  ~ hazmat_references/UN1203 (packing_group, erg_guide)
+  - hazmat_references/NA9037
+  … 17 more
+organization_role_permissions  reference · tenants  code changed
+  40 inserted, 20 updated, 0 deleted · 20 tenants
+
+2 seeds run, 2 with changes (+57 ~22 -1).
+```
+
+A seed lists the rows it reports through `Run.Change` (the first 200), and counts the rest through
+`Run.Changed`; a seed that reports neither shows `no changes`. With `-json` each seed carries its
+reason, counts, `changes` and `changes_truncated`. A seed that fails is listed with its error and
+the command exits 1.
 
 Exit codes: `0` ok, `1` failure, `2` usage error or refusal (a missing flag would lift it), `3` a
 check found problems.
@@ -389,8 +463,13 @@ migrate [1/4] 20261025110000_edi_partner_index  statement 1/2
 migrate [2/4] 20261025120000_rate_tables  lock timeout, retry 1: ERROR: canceling statement due to lock timeout (SQLSTATE 55P03)
           blocked by pid 48121 report-runner, active for 4m13s, AccessShareLock: SELECT s.pro_number, sum(m.distance) FROM …
 seed    [3/7] organization_role_permissions  tenants 900/9,000
+seed    [3/7] organization_role_permissions  216,000 rows (+18,000 ~9,000 -0) in 7.0s
 seed    done: 7 seeds applied in 13.2s
 ```
+
+A seed that reports what it changed (`Run.Changed`) shows `+inserted ~updated -deleted` after its
+rows, in the plain lines, in `-json` events (`inserted`, `updated`, `deleted`) and in the live
+view.
 
 ## Console
 

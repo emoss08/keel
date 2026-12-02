@@ -18,8 +18,9 @@ Commands:
   migrate baseline  record migrations up to version as applied
   migrate repair    accept the current checksum of a changed migration
   seed apply        apply seeds that changed, or the named ones
-  seed plan         show which seeds would run and why
+  seed plan         show which seeds would run and why, or what they would change
   seed status       list seeds with their state
+  seed history      list recorded seed runs, newest first
   seed prune        delete records of seeds no longer registered
   reset             recreate the database from the current template
   template          list template databases

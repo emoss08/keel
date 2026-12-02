@@ -67,6 +67,9 @@ func (j *JSON) Seed(e seedport.Event) {
 		Tenants:     e.Tenants,
 		TenantsDone: e.TenantsDone,
 		Rows:        e.Rows,
+		Inserted:    e.Inserted,
+		Updated:     e.Updated,
+		Deleted:     e.Deleted,
 		DurationMS:  ms(e.Duration),
 		Error:       errText(e.Err),
 	}
@@ -98,6 +101,9 @@ type JSONEvent struct {
 	Tenants     int            `json:"tenants,omitempty"`
 	TenantsDone int            `json:"tenants_done,omitempty"`
 	Rows        int64          `json:"rows,omitempty"`
+	Inserted    int64          `json:"inserted,omitempty"`
+	Updated     int64          `json:"updated,omitempty"`
+	Deleted     int64          `json:"deleted,omitempty"`
 	DurationMS  int64          `json:"duration_ms,omitempty"`
 	Error       string         `json:"error,omitempty"`
 }
@@ -186,6 +192,34 @@ func HistoryJSON(rows []migrateport.Record) any {
 	out := make([]record, 0, len(rows))
 	for _, r := range rows {
 		out = append(out, record{r.Version, r.Name, r.Source, r.Checksum, timePtr(r.AppliedAt), ms(r.Duration)})
+	}
+	return map[string]any{"history": out}
+}
+
+// SeedHistoryJSON is the document of seed history.
+func SeedHistoryJSON(es []seedport.HistoryEntry) any {
+	type entry struct {
+		RunID       string     `json:"run_id"`
+		Name        string     `json:"name"`
+		Kind        string     `json:"kind"`
+		Outcome     string     `json:"outcome"`
+		Error       string     `json:"error,omitempty"`
+		StartedAt   *time.Time `json:"started_at,omitempty"`
+		DurationMS  int64      `json:"duration_ms"`
+		Tenants     int        `json:"tenants,omitempty"`
+		Rows        int64      `json:"rows"`
+		Inserted    int64      `json:"inserted"`
+		Updated     int64      `json:"updated"`
+		Deleted     int64      `json:"deleted"`
+		Fingerprint string     `json:"fingerprint"`
+		Environment string     `json:"environment,omitempty"`
+		Revision    string     `json:"revision,omitempty"`
+		Version     string     `json:"version,omitempty"`
+	}
+	out := make([]entry, 0, len(es))
+	for _, e := range es {
+		out = append(out, entry{e.RunID, e.Name, e.Kind, e.Outcome, e.Error, timePtr(e.StartedAt), ms(e.Duration),
+			e.Tenants, e.Rows, e.Inserted, e.Updated, e.Deleted, e.Fingerprint, e.Environment, e.Revision, e.Version})
 	}
 	return map[string]any{"history": out}
 }
@@ -289,11 +323,12 @@ func SeedStatusJSON(rows []seedport.Status) any {
 		DurationMS int64      `json:"duration_ms,omitempty"`
 		Rows       int64      `json:"rows,omitempty"`
 		Tenants    int        `json:"tenants,omitempty"`
+		Detail     string     `json:"detail,omitempty"`
 	}
 	out := make([]status, 0, len(rows))
 	for _, s := range rows {
 		out = append(out, status{SeedJSON(s.Seed), s.State.String(), ReasonJSON(s.Reason), timePtr(s.AppliedAt),
-			ms(s.Duration), s.Rows, s.Tenants})
+			ms(s.Duration), s.Rows, s.Tenants, s.Detail})
 	}
 	return map[string]any{"seeds": out}
 }

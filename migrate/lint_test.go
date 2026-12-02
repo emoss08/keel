@@ -108,3 +108,75 @@ func TestLintIgnoreAndCustomRules(t *testing.T) {
 		t.Fatalf("Go migration findings %v", got)
 	}
 }
+
+func TestLintProjectRules(t *testing.T) {
+	rules := []LintRule{
+		RequireAfter("SELECT app_rls.reconcile();", "  ", "ANALYZE"),
+		RerunSafeIndexes(),
+		TenantPolicies("organization_id", `"business_unit_id"`),
+	}
+	cases := []struct {
+		name string
+		sql  string
+		want string
+	}{
+		{"after statement repeated", "SELECT 1;\nselect APP_RLS.reconcile( );", "[after-automatic:2:warning]"},
+		{"after statement in a comment", "-- SELECT app_rls.reconcile();\n/* SELECT app_rls.reconcile(); */\nSELECT 1;", "[]"},
+		{"after statement as a part", "SELECT app_rls.reconcile() FROM t;\nSELECT 'app_rls.reconcile()';", "[]"},
+		{"second after statement", "ANALYZE;", "[after-automatic:1:warning]"},
+
+		{"rerun-safe indexes", "--keel:notx\nCREATE INDEX CONCURRENTLY IF NOT EXISTS a ON t (x);\n--keel:split\nDROP INDEX CONCURRENTLY IF EXISTS b;\n--keel:split\nREINDEX INDEX CONCURRENTLY c;", "[]"},
+		{"unguarded create", "--keel:notx\nCREATE UNIQUE INDEX CONCURRENTLY a ON t (x);", "[notx-idempotent:2:error]"},
+		{"unnamed create", "--keel:notx\nCREATE INDEX CONCURRENTLY ON t (x);", "[notx-idempotent:2:error]"},
+		{"unguarded drop", "--keel:notx\nDROP INDEX CONCURRENTLY b;", "[notx-idempotent:2:error]"},
+		{"transactional index", "CREATE INDEX IF NOT EXISTS a ON t (x);\nDROP INDEX b;", "[index-concurrently:1:warning]"},
+
+		{"tenant table", "CREATE TABLE notes (\n  id text PRIMARY KEY,\n  \"organization_id\" text NOT NULL,\n  business_unit_id text NOT NULL,\n  body text NOT NULL DEFAULT 'it''s -- not a comment',\n  CONSTRAINT fk FOREIGN KEY (organization_id) REFERENCES orgs (id)\n);", "[]"},
+		{"table with its own policy", "CREATE TABLE public.units (id text PRIMARY KEY);\nALTER TABLE units ENABLE ROW LEVEL SECURITY;\nCREATE POLICY p ON ONLY public.\"units\" TO app USING (true);", "[]"},
+		{"table without tenant columns", "SELECT 1;\nCREATE TABLE IF NOT EXISTS states (code text PRIMARY KEY);", "[tenant-rls:2:error]"},
+		{"table with one tenant column", "CREATE UNLOGGED TABLE sessions (id text, business_unit_id text, CHECK (organization_id IS NULL));", "[tenant-rls:1:error]"},
+		{"policy on another table", "CREATE TABLE a (id text);\nCREATE POLICY p ON b USING (true);", "[tenant-rls:1:error]"},
+		{"unclosed table", "CREATE UNLOGGED TABLE scratch (id text", "[tenant-rls:1:error]"},
+		{"tables not checked", "CREATE TEMP TABLE x (id int);\nCREATE TABLE y (LIKE x);\nCREATE TABLE z AS SELECT 1;\nCREATE TABLE p PARTITION OF q FOR VALUES IN (1);\nCREATE POLICY;", "[]"},
+		{"table in a comment", "-- CREATE TABLE ghosts (id text);\n/* CREATE TABLE spirits (id text); */\nSELECT 1;", "[]"},
+		{"ignored", "--keel:lint_ignore tenant-rls\nCREATE TABLE states (code text PRIMARY KEY);", "[]"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := fmt.Sprint(lintOne(t, c.sql, rules...)); got != c.want {
+				t.Fatalf("got %s, want %s", got, c.want)
+			}
+		})
+	}
+}
+
+func TestLintProjectRuleMessages(t *testing.T) {
+	ms, err := one(files("20260101000000_m.sql", "CREATE TABLE states (code text);\nSELECT reconcile();")).Migrations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := Lint(ms, RequireAfter("SELECT reconcile();"), TenantPolicies("organization_id", "business_unit_id"))
+	want := []string{
+		"states has no organization_id or business_unit_id column, so the statements the migrator runs after every run cannot protect it: create its row-level security policies in this migration, or mark a table without tenant data --keel:lint_ignore tenant-rls",
+		"the migrator runs SELECT reconcile() after every run that applies a migration; drop it from the migration",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("findings %+v", got)
+	}
+	for i, f := range got {
+		if f.Message != want[i] {
+			t.Errorf("finding %d: %q, want %q", i, f.Message, want[i])
+		}
+	}
+	multi, err := one(files("20260101000000_m.sql", "SELECT b();")).Migrations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := Lint(multi, RequireAfter("SELECT a(); SELECT b()")); len(got) != 1 ||
+		got[0].Message != "the migrator runs SELECT b() after every run that applies a migration; drop it from the migration" {
+		t.Fatalf("a statement of several: %+v", got)
+	}
+	if got := Lint(ms, RequireAfter(), TenantPolicies()); len(got) != 0 {
+		t.Fatalf("rules without statements or columns found %+v", got)
+	}
+}

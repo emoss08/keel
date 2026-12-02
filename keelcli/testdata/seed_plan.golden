@@ -6,6 +6,7 @@ organization_roles             reference            yes   new
 organization_role_permissions  reference · tenants  yes   code changed
 document_template_starters     reference            no    excluded
 system_agent_definitions       reference            no    excluded
+backfill_rate_currency         once                 no    excluded
 test_organizations             fixture              no    excluded
 workers                        fixture              no    excluded
 shipments                      fixture              no    excluded

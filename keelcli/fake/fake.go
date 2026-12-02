@@ -40,6 +40,8 @@ type Engine struct {
 	seeds      []*seed
 	orphans    []seedport.Status
 	templates  []migrateport.Template
+	history    []seedport.HistoryEntry
+	runs       int
 	env        seedport.Environment
 	stamped    string
 }
@@ -83,6 +85,7 @@ func New(opts Options) *Engine {
 	e := &Engine{opts: opts, created: opts.Now(), env: opts.Environment}
 	e.migrations = demoMigrations(e.created, opts)
 	e.seeds = demoSeeds(e.created, opts)
+	e.history = demoHistory(e.seeds)
 	e.orphans = demoOrphans(e.created)
 	e.templates = demoTemplates(e.created)
 	for _, m := range e.migrations {

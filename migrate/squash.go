@@ -2,9 +2,11 @@ package migrate
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -33,7 +35,9 @@ type SquashOptions struct {
 	To string
 	// Dump is the pg_dump command, such as ["docker", "exec", "keelpg", "pg_dump", "-U", "keel",
 	// "-d", "{db}"]; default ["pg_dump"]. "{dsn}" and "{db}" in an argument are replaced by the
-	// scratch database's DSN and name; without either, --dbname={dsn} is appended.
+	// scratch database's DSN and name; without either, --dbname={dsn} is appended. The DSN given
+	// to the command carries no password, which would show in process listings: the password is
+	// in the command's PGPASSWORD (docker exec forwards it with -e PGPASSWORD).
 	Dump []string
 	// Options configure the migrations applied to the scratch databases, such as After.
 	Options Options
@@ -190,10 +194,15 @@ func (sq squasher) verify(ctx context.Context, content, want string) error {
 	return nil
 }
 
-// runDump runs pg_dump against the scratch database.
+// runDump runs pg_dump against the scratch database. The DSN goes on its command line without
+// its password, which goes in its environment as PGPASSWORD.
 func runDump(ctx context.Context, cmd []string, dsn, db string) (string, error) {
 	if len(cmd) == 0 {
 		cmd = []string{"pg_dump"}
+	}
+	dsn, password, err := splitPassword(dsn)
+	if err != nil {
+		return "", err
 	}
 	var args []string
 	placed := false
@@ -211,10 +220,99 @@ func runDump(ctx context.Context, cmd []string, dsn, db string) (string, error) 
 	var stdout, stderr bytes.Buffer
 	c := exec.CommandContext(ctx, cmd[0], args...)
 	c.Stdout, c.Stderr = &stdout, &stderr
+	if password != "" {
+		c.Env = append(os.Environ(), "PGPASSWORD="+password)
+	}
 	if err := c.Run(); err != nil {
 		return "", fmt.Errorf("migrate: squash: %s: %w: %s", cmd[0], err, strings.TrimSpace(stderr.String()))
 	}
 	return stdout.String(), nil
+}
+
+// splitPassword returns dsn without its password, and the password: a URL's user password or
+// password parameter, or a keyword/value string's password.
+func splitPassword(dsn string) (string, string, error) {
+	if strings.HasPrefix(dsn, "postgres://") || strings.HasPrefix(dsn, "postgresql://") {
+		u, err := url.Parse(dsn)
+		if err != nil {
+			return "", "", fmt.Errorf("migrate: squash: parse DSN: %w", err)
+		}
+		password, _ := u.User.Password()
+		if password != "" {
+			u.User = url.User(u.User.Username())
+		}
+		if q := u.Query(); q.Has("password") {
+			password = cmp.Or(q.Get("password"), password)
+			q.Del("password")
+			u.RawQuery = q.Encode()
+		}
+		return u.String(), password, nil
+	}
+	var kept []string
+	password := ""
+	for _, kv := range keywordPairs(dsn) {
+		if strings.TrimSpace(kv.key) == "password" {
+			password = kv.value
+			continue
+		}
+		kept = append(kept, kv.text)
+	}
+	return strings.Join(kept, " "), password, nil
+}
+
+// keywordPair is one key=value of a keyword/value connection string: its text as written and its
+// key and unquoted value.
+type keywordPair struct{ text, key, value string }
+
+// keywordPairs splits a keyword/value connection string as libpq does: key = value pairs
+// separated by spaces, a value either bare or in single quotes, with \ escaping in both.
+func keywordPairs(s string) []keywordPair {
+	var out []keywordPair
+	i := 0
+	space := func() {
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r') {
+			i++
+		}
+	}
+	for {
+		space()
+		if i == len(s) {
+			return out
+		}
+		start := i
+		for i < len(s) && s[i] != '=' && s[i] != ' ' {
+			i++
+		}
+		key := s[start:i]
+		space()
+		if i < len(s) && s[i] == '=' {
+			i++
+		}
+		space()
+		var v strings.Builder
+		quoted := i < len(s) && s[i] == '\''
+		if quoted {
+			i++
+		}
+		for i < len(s) {
+			c := s[i]
+			if c == '\\' && i+1 < len(s) {
+				v.WriteByte(s[i+1])
+				i += 2
+				continue
+			}
+			if quoted && c == '\'' {
+				i++
+				break
+			}
+			if !quoted && (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+				break
+			}
+			v.WriteByte(c)
+			i++
+		}
+		out = append(out, keywordPair{text: s[start:i], key: key, value: v.String()})
+	}
 }
 
 // droppedSettings are pg_dump session settings left out of a baseline: keel sets its own

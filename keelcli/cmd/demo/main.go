@@ -5,8 +5,9 @@
 //	go run ./keelcli/cmd/demo up         # the deploy step's live view
 //
 // KEEL_DEMO_SPEED scales simulated time (default 1; 0 is instant). KEEL_DEMO lists scenario
-// switches, comma separated: drift (a changed and a missing migration), fail-migration, fail-seed,
-// production (the database is marked production), no-lock-wait.
+// switches, comma separated: drift (a changed and a missing migration, a once seed changed since
+// it ran), fail-migration, fail-seed, production (the database is marked production),
+// no-lock-wait.
 package main
 
 import (

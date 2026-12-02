@@ -47,6 +47,7 @@ type row struct {
 	statement    int
 	statements   int
 	rows         int64
+	changes      string
 	tenants      int
 	tenantsDone  int
 	failedTenant string
@@ -378,15 +379,15 @@ func (m *Model) seed(e seedport.Event) {
 		}
 	case seedport.SeedStart:
 		r.state, r.started, r.tenants = running, now, e.Tenants
-	case seedport.TenantStart:
+	case seedport.TenantStart, seedport.TenantEnd:
 		r.tenants, r.tenantsDone, r.rows = e.Tenants, e.TenantsDone, e.Rows
-	case seedport.TenantEnd:
-		r.tenants, r.tenantsDone, r.rows = e.Tenants, e.TenantsDone, e.Rows
+		r.changes = render.Changes(e.Inserted, e.Updated, e.Deleted)
 		if e.Err != nil {
 			r.failedTenant = e.Tenant
 		}
 	case seedport.SeedEnd:
 		r.took, r.rows, r.err = e.Duration, e.Rows, e.Err
+		r.changes = render.Changes(e.Inserted, e.Updated, e.Deleted)
 		r.state = endState(e.Err)
 	case seedport.RunEnd:
 		s.ended, s.applied, s.took, s.err = true, e.Total, e.Duration, e.Err

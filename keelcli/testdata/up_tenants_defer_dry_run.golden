@@ -1,0 +1,58 @@
+Would apply 4 migrations:
+  1  20261025110000  edi_partner_index       core  notx · lock_timeout 2s
+  2  20261025120000  rate_tables             core
+  3  20261026080000  backfill_rate_currency  core  go
+  4  R               tenant_rls_helpers      core  repeatable
+Then, in the last migration's transaction:
+  SELECT trenova_rls.reconcile()
+
+-- 20261025110000_edi_partner_index (core)
+--keel:notx
+--keel:lock_timeout 2s
+CREATE INDEX CONCURRENTLY edi_partner_idx ON edi_partners (organization_id, scac);
+--keel:split
+CREATE INDEX CONCURRENTLY edi_partner_docs_idx ON edi_documents (partner_id, received_at DESC);
+
+-- 20261025120000_rate_tables (core)
+CREATE TABLE rate_tables (
+    id text PRIMARY KEY,
+    organization_id text NOT NULL,
+    name text NOT NULL,
+    effective daterange NOT NULL
+);
+
+ALTER TABLE shipments ADD COLUMN rate_table_id text REFERENCES rate_tables (id);
+ALTER TABLE shipments ADD COLUMN currency text NOT NULL;
+CREATE INDEX shipments_rate_table_idx ON shipments (rate_table_id);
+
+-- 20261026080000_backfill_rate_currency (core)
+-- Go migration: runs its function; no SQL to show.
+
+-- R_tenant_rls_helpers (core)
+-- Re-applied whenever this file changes.
+CREATE OR REPLACE FUNCTION trenova_rls.reconcile() RETURNS void
+LANGUAGE plpgsql AS $$
+DECLARE
+    t record;
+BEGIN
+    FOR t IN SELECT table_name FROM information_schema.columns
+             WHERE column_name = 'organization_id' AND table_schema = 'public'
+    LOOP
+        EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t.table_name);
+    END LOOP;
+END;
+$$;
+
+Seeds, as the database stands now:
+SEED                           KIND                 RUNS  REASON
+us_states                      reference            no    up to date
+hazmat_references              reference            yes   input changed (data/hazmat.yaml)
+ifta_jurisdictions             reference            no    up to date
+organization_roles             reference            yes   new
+organization_role_permissions  reference · tenants  no    deferred
+document_template_starters     reference            yes   version changed
+system_agent_definitions       reference            no    up to date
+backfill_rate_currency         once                 no    once applied
+test_organizations             fixture              yes   new
+workers                        fixture              yes   new
+shipments                      fixture              yes   new

@@ -77,10 +77,11 @@ func (x *Seeds) Status(ctx context.Context) ([]seedport.Status, error) {
 	return out, nil
 }
 
-// options are the run options with a selection, force and observer.
-func (x *Seeds) options(only []string, force bool, observe func(seed.Event)) seed.Options {
+// options are the run options with a selection, force, the tenant mode and observer.
+func (x *Seeds) options(sel seedport.PlanOptions, observe func(seed.Event)) seed.Options {
 	o := x.Options
-	o.Only, o.Force, o.Observer, o.DryRun = only, force, observe, false
+	o.Only, o.Force, o.Observer, o.DryRun, o.Rollback = sel.Only, sel.Force, observe, false, false
+	o.SkipTenants, o.OnlyTenants = sel.SkipTenants, sel.OnlyTenants
 	return o
 }
 
@@ -90,7 +91,7 @@ func (x *Seeds) Plan(ctx context.Context, opts seedport.PlanOptions) ([]seedport
 	if err != nil {
 		return nil, err
 	}
-	p, err := x.Registry.Plan(ctx, db, x.options(opts.Only, opts.Force, nil))
+	p, err := x.Registry.Plan(ctx, db, x.options(opts, nil))
 	if err != nil {
 		return nil, err
 	}
@@ -105,8 +106,34 @@ func (x *Seeds) Apply(ctx context.Context, opts seedport.ApplyOptions, observe s
 		t.observe(seedport.Event{Kind: seedport.RunEnd, Err: err})
 		return err
 	}
-	_, err = x.Registry.Apply(ctx, db, x.options(opts.Only, opts.Force, t.event))
+	_, err = x.Registry.Apply(ctx, db, x.options(seedport.PlanOptions(opts), t.event))
 	return err
+}
+
+// Diff runs the seeds the plan selects, each in a transaction it rolls back, and reports what each
+// would change.
+func (x *Seeds) Diff(ctx context.Context, opts seedport.PlanOptions) ([]seedport.Result, error) {
+	db, err := x.DB.DB(ctx)
+	if err != nil {
+		return nil, err
+	}
+	o := x.options(opts, nil)
+	o.Rollback = true
+	rep, err := x.Registry.Apply(ctx, db, o)
+	return results(rep.Results), err
+}
+
+// History reads the recorded runs of the named seed, or of every seed, newest first.
+func (x *Seeds) History(ctx context.Context, name string, limit int) ([]seedport.HistoryEntry, error) {
+	db, err := x.DB.DB(ctx)
+	if err != nil {
+		return nil, err
+	}
+	es, err := seed.History(ctx, db, seed.HistoryRequest{Name: name, Limit: limit})
+	if err != nil {
+		return nil, err
+	}
+	return history(es), nil
 }
 
 // Prune deletes the records of seeds no longer registered and returns what they recorded.

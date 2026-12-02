@@ -34,6 +34,7 @@ tenant (see [Tenancy](#tenancy)).
 - [Errors](#errors)
 - [Migrations](#migrations)
 - [Seeds](#seeds)
+  - [Data seeds](#data-seeds-keelseedseedfile)
 - [Performance notes](#performance-notes)
 - [Testing](#testing)
 - [Coming from Bun](#coming-from-bun)
@@ -55,6 +56,7 @@ pgx v5 and never uses `database/sql`.
 | `github.com/emoss08/keel/migrate` | migrations: apply, plan, squash, lint, templates, `Require` |
 | `github.com/emoss08/keel/seed` | reference data and fixtures, re-applied when their inputs change |
 | `github.com/emoss08/keel/keelcli` | an application's database binary: migrations and seeds as commands, live views and a console |
+| `github.com/emoss08/keel/project` | `keel.yaml`, the project file the prebuilt `keel` runs every database of a repository from |
 | `github.com/emoss08/keel/schema` | table metadata the generator writes; applications do not use it directly |
 
 ## Configuration
@@ -4059,6 +4061,16 @@ JSON document. Exit codes: `1` failure, `2` usage error or refusal, `3` a check 
 `baseline`, `repair`, `template prune`, `reset`) need `-yes` without a terminal and refuse a
 database marked production unless `-yes-production` is given; `reset` refuses it always.
 
+A repository with several databases, or with data seeds, describes them in a `keel.yaml` at its
+root instead of passing flags, and the same `keel` runs each by name: `keel -db identity up`,
+`keel up -all`, `keel -db identity logins` (login roles with SCRAM verifiers), `keel seed check
+-all`, `keel seed inventory` and, in CI, `keel check` (every database's migration lint, stamp, seed
+files and inventory, with no database URL needed). The file names each database's connection
+(`${NAME}` and `${NAME:-default}` read the environment and an optional env file), migration
+sources, `after`/`ensure` statements, environment mark, tenants, seed and fixture directories,
+login roles and lint rules; its format is in
+[migrations-and-seeds.md](migrations-and-seeds.md#the-project-file-keelyaml).
+
 The same commands, with seeds, make an application's own database binary: one
 [`keelcli.App`](../keelcli/README.md) names the migrations, the seeds and the database
 configuration, and keelcli builds the rest:
@@ -4250,7 +4262,8 @@ the design and how the binaries that run seeds are laid out.
 | Kind | Runs | Re-runs |
 |---|---|---|
 | `seed.Reference` | everywhere, on every deploy | when its fingerprint changes: its name, `Version`, input files or `Fingerprint()` result |
-| `seed.Fixture` | development and test databases; refused on a database marked production | never: reset the database |
+| `seed.Once` | everywhere, production included: a backfill recorded like a migration | never, not even forced; a change since it ran shows as `seed.Drifted` |
+| `seed.Fixture` | development and test databases; refused on a database marked production | never: reset the database; a change since it ran shows as `seed.Drifted` |
 
 ### Declaring seeds
 
@@ -4286,7 +4299,7 @@ var CustomerDefaults = Seeds.Add(seed.Seed{
     Kind:        seed.Reference,
     After:       []*seed.Seed{Plants},
     PerTenant:   true,
-    Fingerprint: defaults.Fingerprint, // func() string over the code-built defaults
+    Fingerprint: defaults.Fingerprint, // func() (string, error) over the code-built defaults
     Timeout:     30 * time.Second,
     Run: func(ctx context.Context, r *seed.Run) error {
         _, err := fleetdb.Customers.CreateOrSkip(ctx, r.DB, defaults.Customers(),
@@ -4299,20 +4312,22 @@ var CustomerDefaults = Seeds.Add(seed.Seed{
 | Field | Meaning |
 |---|---|
 | `Name` | stable identity, the key of the seed's bookkeeping row |
-| `Kind` | `seed.Reference` or `seed.Fixture`; required |
+| `Kind` | `seed.Reference`, `seed.Once` or `seed.Fixture`; required |
 | `Description` | what the seed writes, for status output |
 | `After` | seeds that run first; they must be in the same (merged) registry |
 | `Inputs` | files the seed reads: `seed.Files(fsys, paths...)`; a path may be a glob (`data/*.csv`) |
-| `Fingerprint` | `func() string` whose result joins the fingerprint, for data built from code |
+| `Fingerprint` | `func() (string, error)` whose result joins the fingerprint, for data built from code; an error fails the seed's validation |
 | `Version` | joins the fingerprint; bump it when a change to `Run` changes what it writes |
 | `PerTenant` | `Run` runs once per tenant, each in its own transaction with the tenant's scope |
-| `Timeout` | bounds one run (one tenant of a `PerTenant` seed) |
+| `Timeout` | bounds one run (one tenant, or one batch with `RunTenants`, of a `PerTenant` seed) |
 | `Run` | the work; idempotent upserts for reference data, plain creates for fixtures |
+| `RunTenants` | instead of `Run` on a `PerTenant` seed: the work for a batch of pending tenants, below |
 
 `seed.Merge(reference.Seeds, fixtures.Seeds)` combines registries, for a development binary that
 applies both. `Registry.Validate`, `Plan` and `Apply` report every problem at once (`errors.Join`):
 missing or duplicate names, a missing `Kind` or `Run`, `After` seeds outside the registry, cycles,
-a reference seed after a fixture, and unreadable inputs. `Registry.Seeds()` returns the seeds in
+a reference or once seed after a fixture, a `PerTenant` once seed, neither or both of `Run` and
+`RunTenants`, `RunTenants` without `PerTenant`, a failing `Fingerprint`, and unreadable inputs. `Registry.Seeds()` returns the seeds in
 dependency order, each with its `After`, for a tool that draws the graph.
 
 ### Applying
@@ -4345,15 +4360,31 @@ report, err := reference.Seeds.Apply(ctx, db, seed.Options{
   `keel_seed_tenants` commits with its data; the seed's `keel_seeds` row is written once every
   tenant succeeded. A run that fails at tenant 4,000 of 9,000 stops there, and the next run skips
   the tenants already applied with the current fingerprint. A forced run reruns every tenant.
+- **Batches.** A `PerTenant` seed with `RunTenants` receives up to `Options.TenantBatch` (default
+  500) pending tenants at once, in one transaction under the `System` context; each `Tenant` carries
+  its tenant column values in `Values`, in `keel.Config.TenantColumns` order, so one statement can
+  write every tenant's rows (`unnest`). The batch's `keel_seed_tenants` rows commit with it; a
+  failing batch rolls back alone and the next run resumes there.
+- **Deferring tenants.** `Options.SkipTenants` leaves the pending tenants of `PerTenant` seeds for
+  later: those seeds and every seed after one are `seed.Deferred`. `Options.OnlyTenants` runs only
+  the `PerTenant` seeds. A deploy over many tenants runs `up -tenants=defer`, and a worker drains
+  the rest with `seed apply -tenants-only`.
 - **Locking.** A run holds a session advisory lock, polled so a waiting process holds no
   transaction open; a second process waits and reports `LockWait` events about every second,
   naming the backend that holds the lock. Run seeds against Postgres directly, not through a
   transaction-mode pooler.
-- **Bookkeeping.** `Apply` creates `keel_seeds`, `keel_seed_tenants` and `keel_meta` on first use.
-  They hold no tenant data and are not tenant tables.
+- **Bookkeeping.** `Apply` creates `keel_seeds`, `keel_seed_tenants`, `keel_seed_runs`,
+  `keel_seed_rows` and `keel_meta` on first use. They hold no tenant data and are not tenant tables.
+- **History.** Every run of a seed (every batch of a `RunTenants` seed) is a row of
+  `keel_seed_runs` with its run ID (`Report.RunID`), tenants, fingerprint, environment,
+  `Options.Revision` and `Options.Version`, duration, rows, changes, outcome and error. An applied
+  run's row commits with its data; a failed one is written afterwards in a transaction of its own.
+  `seed.History(ctx, db, seed.HistoryRequest{Name: "plants", Limit: 20})` reads them newest first
+  (default 50).
 
-`seed.Tenant` is `{Key, Name, Context}`: `Key` is stable and unique, `Context` returns the context
-with the tenant's scope, the one `keel.Config.Tenant` reads:
+`seed.Tenant` is `{Key, Name, Context, Values}`: `Key` is stable and unique, `Context` returns the
+context with the tenant's scope, the one `keel.Config.Tenant` reads, and `Values` holds its tenant
+column values, which a `RunTenants` seed needs:
 
 ```go
 func All(ctx context.Context, db *keel.DB) iter.Seq2[seed.Tenant, error] {
@@ -4366,7 +4397,7 @@ func All(ctx context.Context, db *keel.DB) iter.Seq2[seed.Tenant, error] {
         for _, o := range orgs {
             t := seed.Tenant{Key: string(o.ID), Name: o.Name, Context: func(ctx context.Context) context.Context {
                 return withTenant(ctx, o.ID, o.BusinessUnitID)
-            }}
+            }, Values: []string{string(o.ID), string(o.BusinessUnitID)}}
             if !yield(t, nil) {
                 return
             }
@@ -4384,10 +4415,16 @@ func All(ctx context.Context, db *keel.DB) iter.Seq2[seed.Tenant, error] {
 | `Only` | the seeds named and the seeds they run `After`; the rest are `Excluded` |
 | `Force` | runs the seeds named in `Only` (or all) whatever their state; never fixtures on production |
 | `DryRun` | plans and reports without the lock or any write |
+| `Rollback` | runs every planned seed and rolls it back: the report says what would change, nothing is recorded |
+| `SkipTenants`, `OnlyTenants` | defer `PerTenant` seeds, or run only them |
+| `TenantBatch` | tenants per `RunTenants` transaction; default 500 |
+| `ChangeLimit` | changed rows a seed's result lists (`Run.Change`); default 200 |
+| `Revision`, `Version` | recorded with every run in `keel_seed_runs` |
 | `Observer` | receives progress events |
 
 The `Report` lists every registered seed in dependency order with its `Reason`, whether it `Ran`,
-the tenants it applied, its rows, duration and error. It is filled as far as the run got even
+the tenants it applied, its rows, inserted, updated and deleted counts, the changes it listed,
+duration and error, and carries the run's `RunID`. It is filled as far as the run got even
 when `Apply` returns an error.
 
 ### Plans and status
@@ -4405,11 +4442,14 @@ with whether it runs and why.
 | `seed.UpToDate` | no | applied with the current fingerprint |
 | `seed.FixtureApplied` | no | a fixture that already ran |
 | `seed.Excluded` | no | not selected by `Only` |
+| `seed.OnceApplied` | no | a once seed that already ran |
+| `seed.Deferred` | no | a `PerTenant` seed (or one after it) left for later by `SkipTenants`/`OnlyTenants` |
 | `seed.Refused` | no | a fixture on a production database |
 
 `keel_seeds` stores each input's hash, so a plan names the file that changed, and
 `PlanItem.Detail` explains every change found. `Registry.Status(ctx, db)` returns each registered
-seed's state (`seed.Applied`, `seed.Pending`, `seed.Changed` with its reason) with when it was
+seed's state (`seed.Applied`, `seed.Pending`, `seed.Changed` with its reason, `seed.Drifted` for a
+fixture or once seed changed since it ran, with the changes in `Detail`) with when it was
 applied, how long it took, its rows and the tenants applied, followed by `seed.Removed` entries for
 seeds the database records that are no longer registered. `Registry.Prune(ctx, db)` deletes those.
 
@@ -4434,6 +4474,8 @@ seed.Production`, fails with `seed.ErrRefused` before anything runs, whichever b
 | `r.DB`, `r.Seed`, `r.Tenant`, `r.Environment` | the database, the seed, the tenant (`PerTenant`), the run's environment |
 | `r.Rand()` | a PCG generator seeded from the seed's name, fingerprint and tenant key: the same data on every machine |
 | `r.Count(n)` | adds to the rows the report shows; feed it `Copy`, `CreateOrSkip`, `Upsert` results |
+| `r.Changed(inserted, updated, deleted)` | reports what the seed changed (and adds it to the rows); `keel_seed_runs`, `seed plan -diff` and `keeltest.Idempotent` read it |
+| `r.Change(seed.Change{...})` | records one changed row (table, `ActionInsert`/`ActionUpdate`/`ActionDelete`, key, changed columns); the first `ChangeLimit` are kept |
 | `seed.YAML[T](r, path)` | decodes YAML with `github.com/goccy/go-yaml`; a duplicated key is an error |
 | `seed.JSON[T](r, path)` | decodes JSON with the database's codec (`keel.Config.JSON`) |
 | `seed.CSV[T](r, path)` | decodes every CSV record into a struct `T` |
@@ -4493,7 +4535,7 @@ reads with `Get` and loads the value from the database when it is absent.
 holding backend), `LockAcquired`, `Planned` (with the plan), then per seed `SeedStart` (with its
 `Reason`, `Index` of `Total`, and `Tenants` to run), `TenantStart`/`TenantEnd` (with the tenant's
 key, `TenantsDone`, rows, duration and error), `SeedEnd` (rows, duration, error), and finally
-`RunEnd`, always last. The observer is called from the goroutine running the seed, so with
+`RunEnd`, always last. `SeedEnd` and `TenantEnd` carry the inserted, updated and deleted counts. The observer is called from the goroutine running the seed, so with
 `Parallel` above 1 from several at once: make it safe for concurrent use, and do not block in it.
 
 ### Command line
@@ -4507,7 +4549,11 @@ trenova-db up -env production       # deploy: migrate, mark the database, apply 
 trenova-devdb seed plan             # which seeds would run and why (input changed, version changed, ...)
 trenova-devdb seed apply            # apply what changed, with a live view in a terminal
 trenova-devdb seed apply -force us_states
+trenova-devdb seed plan -diff       # run what would run, roll it back, list the rows it would change
 trenova-devdb seed status           # state, reason, rows and tenants; orphaned records last
+trenova-devdb seed history roles    # recorded runs of one seed, newest first
+trenova-db up -tenants=defer        # deploy without the per-tenant work ...
+trenova-db seed apply -tenants-only # ... which a worker drains afterwards
 trenova-devdb seed prune -yes       # delete the records of seeds no longer registered
 trenova-devdb reset -yes            # back to migrations and reference seeds, no fixtures
 ```
@@ -4516,6 +4562,147 @@ trenova-devdb reset -yes            # back to migrations and reference seeds, no
 marked production fails the run before anything applies, and the destructive commands refuse it
 without `-yes-production`. Per-tenant seeds show their progress per tenth of the tenants in plain
 output and as a progress bar in a terminal.
+
+### Data seeds: keel/seed/seedfile
+
+Package `github.com/emoss08/keel/seed/seedfile` builds seeds from YAML files instead of Go: every
+`*.yaml` at the root of a seeds directory (kinds `reference` and `once`) or a fixtures directory
+(kind `fixture`) is one seed named for the file. The prebuilt `keel` reads them through the project
+file; a program can load them itself:
+
+```go
+set, err := seedfile.Load(seedfile.Config{
+    Database:    "identity",
+    Seeds:       os.DirFS("internal/database/seeds"),
+    SeedsDir:    "internal/database/seeds", // how messages name the files
+    Fixtures:    os.DirFS("internal/database/fixtures"),
+    FixturesDir: "internal/database/fixtures",
+    Manifest:    manifest, // schema.ReadManifest of keel gen -manifest's file
+    Tenants: seedfile.Tenants{
+        Columns: []string{"organization_id", "business_unit_id"},
+        Roots: map[string]map[string]string{
+            "organizations":  {"organization_id": "id", "business_unit_id": "business_unit_id"},
+            "business_units": {"business_unit_id": "id"},
+        },
+    },
+})
+// every problem of every file, each at file:line:col, joined
+err = set.CheckCatalog(ctx, db)                  // the same against the live catalog, writing nothing
+report, err := set.Registry().Apply(ctx, db, opts) // a seed.Registry like any other
+```
+
+`Set.Seeds()` lists each seed's name, kind, tables and description; `Set.Key("users", "admin")`
+returns the ID a keyed row gets (other databases' sets name rows through `Config.Peers`).
+
+A complete file, `seeds/tenants.yaml` beside `fixtures/admin.yaml`:
+
+```yaml
+kind: reference                      # reference (default in seeds/), once, fixture (fixtures/ only)
+description: The development tenants
+tables:
+  - table: business_units
+    rows:
+      - {key: default, name: Default}
+  - table: organizations
+    tenant: business_units/default   # a tenant root row: fills business_unit_id
+    rows:
+      - key: acme                    # id = keel.DerivedID("org_", "organizations/acme")
+        name: Acme Logistics
+        state_id: !lookup us_states abbreviation=CA
+        settings: {timezone: America/Los_Angeles, tags: [a, b]}
+```
+
+```yaml
+description: A user who administers every development organization
+after: [tenants]                     # besides what its refs already order it after
+tables:
+  - table: users
+    tenant: business_units/default
+    rows:
+      - key: admin
+        name: Admin
+        username: admin
+        email: !env KEEL_DEV_ADMIN_EMAIL
+        created_on: !now
+        last_seen_at: !ago 2d
+        credentials:                 # child rows: user_credentials.user_id = this row's ID
+          via: user_credentials.user_id
+          rows:
+            - {password_hash: !hash argon2id admin}
+  - table: roles
+    forEach: [organizations/acme]    # the block once per tenant root; keys become key@iteration
+    sync: upsert
+    rows:
+      - key: administrator
+        name: Administrator
+        assignments:
+          via: role_assignments.role_id
+          rows: [{user_id: !ref users/admin}]
+  - table: loads
+    tenant: organizations/acme
+    rows: !csv data/loads.csv         # or !json data/loads.json: an array of row objects
+  - table: shipments
+    tenant: organizations/acme
+    generate:
+      count: 50000
+      row:
+        pro_number: !seq pro 100000
+        customer: !fake company
+        weight: !fake int 100 40000
+        owner_id: !pick users/*
+```
+
+File keys: `kind`, `description`, `after` (seed names), `perTenant: true` (the seed runs once per
+tenant through `RunTenants`, its rows get that tenant's columns and its keys `key@<tenant key>`;
+it names no tenants itself), `tenant` (the default for its blocks), `tables`. Block keys: `table`,
+`sync` (`insert`, `upsert`, `own`), `on` (the columns an upsert or own block matches on; the
+primary key when absent), `tenant` or `forEach`, and one of `rows` or `generate` (fixtures only).
+A row's `key` names it for refs and derives its ID; a written `id` wins. Any list or mapping can
+be `!include path` of another YAML file.
+
+| Tag | Value |
+|---|---|
+| `!ref [db:]table/key` | the named row's ID (or the column the manifest's reference points at) |
+| `!lookup table col=value` | the primary key (or referenced column) of the row whose `col` is value, read once per run |
+| `!hash argon2id text` | a PHC argon2id hash with a salt derived from the seed and row, so it is stable (fixtures only) |
+| `!now`, `!date 2026-03-01`, `!ago 36h`, `!in 2w` | typed by the column: epoch seconds for numbers, `YYYY-MM-DD` for dates, RFC 3339 otherwise; durations take `d` and `w` |
+| `!env NAME` | the variable at run time; unset fails the run (fixtures only) |
+| `!json path` | a value read from a JSON file |
+| `!seq name [start]` | 1, 2, 3, … (or from start) per name in the seed |
+| `!fake kind` | deterministic fake data: `firstName`, `lastName`, `name`, `company`, `email`, `phone`, `street`, `city`, `state`, `postalCode`, `word`, `sentence`, `int <min> <max>` |
+| `!pick table/*` | a deterministic choice of the keyed rows of a table the seed may name |
+
+Paths in `!include`, `!csv` and `!json` are relative to the seed file and may not leave its
+directory (no `..`, no absolute paths, no backslashes).
+
+Rules Load enforces: a reference or once seed never names a fixture's row; only perTenant seeds
+name a perTenant seed's rows; keys are unique per table; tenant columns come from `tenant:`,
+`forEach:` or the parent, never written; refs follow the manifest's references (a `role_id` ref
+must name a `roles` row); enum values must be the type's labels; seeds and blocks that name each
+other in a cycle are refused with the path of the cycle.
+
+Writes are set based: per block, one `MERGE` per 5,000 rows over `jsonb_to_recordset`, updating
+only the columns whose values differ and bumping the manifest's `version` and `updated_at`
+columns on those rows. Every row inserted, updated or deleted reaches `seed.Run` (so `seed plan
+-diff` lists them). An `own` block records the rows it wrote in `keel_seed_rows` and deletes the
+ones it no longer lists, children before parents, including tables the seed no longer writes at
+all.
+
+`Config.Effects` declare what every seed writing a table also does, in its transaction. An `Emit`
+writes outbox events, `Per: "row"` (the default: one per inserted or updated row, narrowed by `On`)
+or `Per: "tenant"` (one per tenant whose rows in the effect's tables were inserted, updated or
+deleted). Its `Payload` is a JSON object template: a string that is exactly `$row.<column>`,
+`$tenant.<column>`, `$event.id`, `$event.type` or `$event.occurredAt` is replaced, at any depth
+of objects and arrays, and every other value is copied as written; a per-tenant event has no row,
+so `$row.*` there is refused at Load. Payloads are checked at Load (on a sample row) and on every
+event against `Config.Contracts/<type>.json`, whose `const` properties the template may omit. Row
+events are written to the outbox after each statement, so a large seed holds one statement's events
+at a time. A `PerTenant` statement runs once per tenant whose rows changed, with the tenant columns
+bound as `$1, $2, …`.
+
+On the benchmark machine (i7-1270P, Postgres 17 in Docker), a 50,000-row generated fixture applies
+in about 0.76 s and a perTenant seed of three rows over 2,000 tenants in about 0.45 s. The writer
+needs PostgreSQL 17 or later.
 
 ## Performance notes
 
@@ -4700,6 +4887,11 @@ The same pattern works for an application:
 - Assert that an index serves a query with `keeltest.UsesIndex(t, ctx, db, q, "idx_name")`: it
   explains the generic plan with sequential scans switched off, so neither a small test table nor a
   value that only a custom plan sees can hide a query no index serves.
+- Assert reference seeds converge with `keeltest.Idempotent(t, ctx, db, registry, opts)`: it
+  applies the seeds, applies every reference seed again forced and rolled back, and fails naming
+  each seed whose second run reported an insert, update or delete through `Run.Changed`, with the
+  rows it listed. A seed that rewrites unchanged rows bumps versions, fires triggers and writes
+  events on every deploy.
 - To exercise `Retry`, return `&pgconn.PgError{Code: "40001"}` from the transaction function.
 
 ### Verifying the schema

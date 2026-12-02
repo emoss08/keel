@@ -128,10 +128,14 @@ func findings(fs []migrate.Finding) []migrateport.Finding {
 
 // seedKind converts a seed kind.
 func seedKind(k seed.Kind) seedport.Kind {
-	if k == seed.Fixture {
+	switch k {
+	case seed.Fixture:
 		return seedport.Fixture
+	case seed.Once:
+		return seedport.Once
+	default:
+		return seedport.Reference
 	}
-	return seedport.Reference
 }
 
 // seedDef converts a registered seed, naming the seeds it runs after.
@@ -162,6 +166,10 @@ func reasonKind(r seed.Reason) seedport.ReasonKind {
 		return seedport.Excluded
 	case seed.Refused:
 		return seedport.Refused
+	case seed.OnceApplied:
+		return seedport.OnceApplied
+	case seed.Deferred:
+		return seedport.Deferred
 	default:
 		return seedport.New
 	}
@@ -181,11 +189,13 @@ func planItems(p seed.Plan) []seedport.PlanItem {
 	return out
 }
 
-// seedStatus converts a seed status: a removed seed is orphaned, and a per-tenant seed some tenants
-// applied with its current fingerprint is partial.
+// seedStatus converts a seed status: a removed seed is orphaned, a per-tenant seed some tenants
+// applied with its current fingerprint is partial, and a fixture or once seed changed since it ran
+// is drifted.
 func seedStatus(s seed.Status) seedport.Status {
 	out := seedport.Status{
 		Reason: reason(s.Reason, s.Changed), AppliedAt: s.AppliedAt, Duration: s.Duration, Rows: s.Rows, Tenants: s.Tenants,
+		Detail: s.Detail,
 	}
 	if s.Seed == nil {
 		out.Seed = seedport.Seed{Name: s.Name, Kind: seedKind(s.Kind)}
@@ -196,10 +206,51 @@ func seedStatus(s seed.Status) seedport.Status {
 	switch {
 	case s.State == seed.Applied:
 		out.State = seedport.Applied
+	case s.State == seed.Drifted:
+		out.State = seedport.Drifted
 	case s.Seed.PerTenant && s.Tenants > 0:
 		out.State = seedport.Partial
 	default:
 		out.State = seedport.Due
+	}
+	return out
+}
+
+// changes converts the changes a seed reported.
+func changes(cs []seed.Change) []seedport.Change {
+	if len(cs) == 0 {
+		return nil
+	}
+	out := make([]seedport.Change, len(cs))
+	for i, c := range cs {
+		out[i] = seedport.Change{Table: c.Table, Action: c.Action, Key: c.Key, Columns: c.Columns}
+	}
+	return out
+}
+
+// results converts the results of a rolled back run.
+func results(rs []seed.Result) []seedport.Result {
+	out := make([]seedport.Result, len(rs))
+	for i, r := range rs {
+		out[i] = seedport.Result{
+			Seed: seedDef(r.Seed), Reason: reason(r.Reason, nil), Ran: r.Ran, Tenants: r.Tenants, Rows: r.Rows,
+			Inserted: r.Inserted, Updated: r.Updated, Deleted: r.Deleted, Changes: changes(r.Changes),
+			Truncated: r.ChangesTruncated, Duration: r.Duration, Err: r.Err,
+		}
+	}
+	return out
+}
+
+// history converts recorded runs.
+func history(es []seed.HistoryEntry) []seedport.HistoryEntry {
+	out := make([]seedport.HistoryEntry, len(es))
+	for i, e := range es {
+		out[i] = seedport.HistoryEntry{
+			RunID: e.RunID, Name: e.Name, Kind: e.Kind, Fingerprint: e.Fingerprint, Environment: e.Environment,
+			Revision: e.Revision, Version: e.Version, Outcome: e.Outcome, Error: e.Error, Tenants: e.Tenants,
+			StartedAt: e.StartedAt, Duration: e.Duration, Rows: e.Rows, Inserted: e.Inserted, Updated: e.Updated,
+			Deleted: e.Deleted,
+		}
 	}
 	return out
 }

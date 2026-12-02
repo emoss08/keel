@@ -303,14 +303,59 @@ the design below:
   context, for the bookkeeping writes, and `DB.JSON`, which returns the configured JSON codec.
 - `Status` lists seeds the database records but the registry no longer has as `seed.Removed`,
   including a `PerTenant` seed whose only trace is the tenants of an unfinished run; `Prune`
-  deletes both.
+  deletes both (their `keel_seeds`, `keel_seed_tenants` and `keel_seed_rows` rows; their history
+  stays).
+- A third kind, `seed.Once`, is a backfill recorded like a migration: it runs once in every
+  environment, production included, and never again, not even with `Force`. A fixture or once seed
+  whose fingerprint changed since it ran is `seed.Drifted` in `Status` (and `PlanItem.Drifted` in a
+  plan), with the changed inputs and every change named in `Detail`; it does not run. `Validate`
+  refuses a `PerTenant` once seed (a re-run for a new tenant could apply it twice to shared data)
+  and a once or reference seed after a fixture.
+- `Seed.Fingerprint` returns `(string, error)`; an error (or a panic) fails `Validate`, `Plan`,
+  `Status`, `Apply` and `ApplyTenant`, naming the seed.
+- A `PerTenant` seed may set `RunTenants` instead of `Run`: it receives up to `Options.TenantBatch`
+  (default 500) pending tenants at once, each with its tenant column values in `Tenant.Values`, in
+  one transaction under the System scope, and their `keel_seed_tenants` rows are written in that
+  transaction. A failed batch rolls back alone; the batches before it stay applied, and the next
+  run resumes at the failed one.
+- `Options.SkipTenants` (`up -tenants=defer`) leaves the pending tenants of `PerTenant` seeds for
+  later: those seeds, and every seed that runs after one, are `seed.Deferred` and stay pending in
+  `Status`. `Options.OnlyTenants` (`seed apply -tenants-only`) runs only `PerTenant` seeds, deferring
+  the rest, so a worker drains what a deploy deferred.
+- `Run.Changed(inserted, updated, deleted)` reports what a seed changed (and adds it to `Rows`),
+  and `Run.Change` records each changed row (table, action, key, changed columns) for the report,
+  keeping the first `Options.ChangeLimit` (default 200) per seed. `Result` carries the counts,
+  `Changes` and `ChangesTruncated`; `SeedEnd` and `TenantEnd` events carry the counts.
+- `Options.Rollback` runs every planned seed in its transaction and rolls it back: the report says
+  what a run would change, and nothing is recorded (no `keel_seeds`, `keel_seed_tenants`, history or
+  environment mark). On a database never seeded the bookkeeping tables are created inside each
+  rolled back transaction, so a seed that reads them runs as it would for real. Each seed is
+  measured against the database as it stands, without the rolled back changes of the seeds before
+  it. `seed plan -diff` is this run.
+- Every run of a seed is a row of `keel_seed_runs` (run ID, kind, tenant count, fingerprint,
+  environment, `Options.Revision`, `Options.Version`, start, duration, rows, inserted, updated,
+  deleted, outcome and error): written in the seed's own transaction when it applies, and in a
+  transaction of its own when it fails, so failures are kept. A `RunTenants` seed writes one row per
+  batch. `seed.History(ctx, db, seed.HistoryRequest{Name, Limit})` reads them newest first
+  (`Report.RunID` names a run's rows); `seed history` prints them.
+- `seed.ApplyTenant(ctx, db, registry, tenant, opts)` applies every `PerTenant` reference seed for
+  one tenant, for an application that creates tenants at run time: in the transaction on `ctx` when
+  there is one (so the tenant and its seeded rows commit together), else in one transaction per
+  seed. It takes no seed lock, writes each seed's `keel_seed_tenants` row at its current fingerprint
+  (so the next `Apply` does not repeat it), skips seeds already applied for the tenant, checks the
+  environment mark like `Apply`, and returns `seed.ErrNotReady` on a database whose seeds were never
+  applied.
+- `keeltest.Idempotent(t, ctx, db, registry, opts)` applies the seeds, applies every reference seed
+  again forced and rolled back, and fails naming each seed whose second run reported a change
+  through `Run.Changed`, with the rows it listed.
 
-### Two kinds of seed
+### Three kinds of seed
 
 | Kind | What | Where it runs | Re-runs when |
 |---|---|---|---|
 | `seed.Reference` | data production needs: states, hazmat references, IFTA jurisdictions, roles, permission sync, document template starters, system agent definitions | `cmd/db` on every deploy, `cmd/devdb`, tests | its fingerprint changes |
-| `seed.Fixture` | development data: test organizations, workers, shipments, … | `cmd/devdb`, tests | never: reset the database |
+| `seed.Once` | a backfill recorded like a migration | everywhere, production included | never; `seed status` says `drifted` when it changed since it ran |
+| `seed.Fixture` | development data: test organizations, workers, shipments, … | `cmd/devdb`, tests | never: reset the database; `seed status` says `drifted` when it changed since it ran |
 
 A database records its environment in `keel_meta` the first time `cmd/db` runs (`-env production`).
 Fixtures refuse to run against a database marked production, whatever binary runs them.
@@ -354,13 +399,14 @@ var PermissionSync = Seeds.Add(seed.Seed{
 | Field | Meaning |
 |---|---|
 | `Name` | stable identity, the key in `keel_seeds` |
-| `Kind` | `seed.Reference` or `seed.Fixture` |
+| `Kind` | `seed.Reference`, `seed.Once` or `seed.Fixture` |
 | `After` | seeds that must have run first; the registry rejects cycles and unknown seeds when built |
 | `Inputs` | embedded files hashed into the fingerprint and readable through `seed.YAML`, `seed.JSON`, `seed.CSV` |
 | `Fingerprint` | a function whose result joins the fingerprint, for data built from code (registries, starters) |
 | `Version` | a string that joins the fingerprint, for a change to `Run` itself |
 | `PerTenant` | `Run` runs once per tenant, with that tenant's scope on the context |
 | `Run` | the work: idempotent upserts for reference data, plain creates for fixtures |
+| `RunTenants` | instead of `Run` on a `PerTenant` seed: the work for a batch of tenants in one transaction under the System scope |
 
 ### Running
 
@@ -410,13 +456,48 @@ report, err := reference.Seeds.Apply(ctx, db, seed.Options{
 | Timeouts | `Seed.Timeout` bounds one seed (per tenant for PerTenant seeds) |
 | Progress events | `Options.Observer` receives plan, lock wait, seed start, tenant progress (n of N), rows, seed end, run end |
 | Rows | `r.Count(n)` adds to the rows the report shows; `Copy`, `CreateMany` and `Upsert` results feed it |
+| Changes | `r.Changed(inserted, updated, deleted)` and `r.Change(...)` report what a seed changed; `keel_seed_runs` keeps the counts, `seed plan -diff` lists the rows |
+| History | `keel_seed_runs`, read by `seed.History` and `seed history [name]`, keeps every run with its outcome and error |
 | Machine output | every command takes `-json` |
 
-There is no rollback. Reference data is idempotent and forward-only, like migrations; fixtures go away
+There is no rollback of applied data (`Options.Rollback` only previews a run). Reference data is idempotent and forward-only, like migrations; fixtures go away
 with a database reset, which takes under a second from a template. That deletes Trenova's rollback
 tracker, persistent entity tracker, `seed_rollbacks`, `Down` methods and the `seed-check`, `seed-clean`,
 `seed-sync` and `seed-rollback` commands. `keel_seeds` rows of seeds no longer registered show in
 `seed status`, and `seed prune` deletes them.
+
+### Data seeds
+
+Status: built, in package `seed/seedfile` ([guide](guide.md#data-seeds-keelseedseedfile), plan in
+[project-and-data-seeds.md](project-and-data-seeds.md)). Seed files are data, so a prebuilt `keel`
+applies them with no application code: `seedfile.Load` turns a database's seeds and fixtures
+directories into one `seed.Seed` per file (`Set.Registry`), each with its files as `Inputs` and a
+`Fingerprint` over what else decides what it writes (the manifest's description of its tables, the
+tenant settings, its tables' effects and contracts, and the values its refs take from other files
+and databases). Where the build differs from or adds to the plan:
+
+- `Config` carries `SeedsDir` and `FixturesDir` beside the two `fs.FS`, only so messages name files
+  as the project does (`services/identity/seeds/tenants.yaml:4:9`).
+- `Info.Kind` is the kind's name (`reference`, `once`, `fixture`) rather than `seed.Kind`, so
+  inventory and JSON output need no conversion.
+- Outbox event IDs come from `keel.NewULID(prefix)`, the time-ordered sibling of `keel.DerivedID`.
+- An `own` block's ownership entry is its match key (`on:` columns, else the primary key), and
+  deletes run before writes, child tables first, so a row that moves from one key to another under
+  a unique constraint does not collide with itself. Tables a seed no longer writes at all are
+  reconciled too.
+- Generated rows (`generate:`) cannot be named by `!ref`: they have no keys. `!pick` names keyed
+  rows only.
+- A `!lookup` returns the column the manifest's reference points at, else the looked-up table's
+  primary key from the catalog.
+- `!env` is read when the seed runs, not at Load, so `seed check` passes on a machine without the
+  variable; `CheckCatalog` casts only values known at Load.
+- The writer uses `MERGE ... RETURNING merge_action()`, so it needs PostgreSQL 17 or later; the
+  catalog read refuses an older server with that message.
+
+Confinement is by path: `!include`, `!csv` and `!json` resolve against the seed file's directory
+through the `fs.FS` given, refusing `..`, absolute paths and backslashes. A symlink inside the
+directory is followed by `os.DirFS`; give `os.DirFS` over a directory you control, or an
+`(*os.Root).FS()`, when the tree is not trusted.
 
 ## keel/keelcli
 
@@ -452,6 +533,14 @@ tracker, persistent entity tracker, `seed_rollbacks`, `Down` methods and the `se
 >   report the attempt that failed on a retry, the migrations or seeds applied on `RunEnd`, and a
 >   zero wait when a lock was free; the adapters translate keel/migrate's and keel/seed's events
 >   to that, and report each `After` statement once it finished.
+> - **The project file.** With a `keel.yaml` the prebuilt `keel` runs every database of a
+>   repository with no application binary: package `project` reads the file and `project.App`
+>   builds the `App` per database (below). `App.Environment` replaces `-env` on every `up`, and
+>   `App.Revision` is recorded with every seed run.
+> - **Seed changes and history.** `seedport` gained `Differ` (`seed plan -diff`, a rolled back
+>   run) and `Historian` (`seed history`); events, the plain lines, `-json` and the live view carry
+>   each seed's inserted, updated and deleted rows (`3 rows (+2 ~1 -0)`), and `seed status` shows a
+>   fixture or once seed changed since it ran as `drifted`.
 > - **Console.** Tabs without an engine behind them (Seeds without seeds, Doctor without a
 >   database) are left out, so `keel` alone opens a console of migrations, templates, lint and
 >   doctor.
@@ -496,16 +585,104 @@ func main() {
 | Command | Does |
 |---|---|
 | (none, in a terminal) | opens the console, below |
-| `up [-to v] [-dry-run]` | migrate, then apply seeds: the one deploy step |
+| `up [-to v] [-dry-run] [-tenants apply\|defer]` | migrate, then apply seeds: the one deploy step; `-tenants=defer` leaves per-tenant seeds' tenants for `seed apply -tenants-only` |
 | `migrate up / plan / status / history / create / squash / stamp / check / lint / baseline / repair` | migrations |
-| `seed apply [names…] / plan / status / prune` | seeds |
+| `seed apply [names…] [-tenants-only] / plan [-diff] / status / history [name] [-limit n] / prune` | seeds; `plan -diff` runs the seeds that would run, rolls each back and lists the rows they would insert (`+`), update (`~`, with the columns) and delete (`-`); `history` lists recorded runs, newest first |
 | `reset` | development only: recreate the database from the current template, building it first when needed |
 | `template [build / prune]` | templates |
 | `doctor` | connectivity, server version, `plan_cache_mode`, extensions, lock holders, template state, environment mark |
+| `check`, `logins`, `seed check`, `seed inventory` | with a project file: every offline check for CI, provision login roles, check seed files, write the seed inventory ([keelcli/README.md](../keelcli/README.md#the-generic-keel-command)) |
 
 Destructive commands (`reset`, `prune`, `repair`, `baseline`, `squash`) confirm with a Huh prompt that
 names the database and its environment mark, and refuse against a production-marked database unless
 `-yes-production` is given. `create` without a name asks for one and for transactional or notx.
+
+### The project file: keel.yaml
+
+The prebuilt `keel` reads a `keel.yaml` at the root of the repository (found from the working
+directory upward, or named with `-project`) and runs each command against one of its databases
+(`-db name`; a file with one database needs none) or, for `up`, `migrate status`, `seed status`,
+`seed plan` and `seed check`, against every one in file order with `-all`, each database's output
+headed by its name (a `{"database": name}` line with `-json`), stopping at the first that fails.
+`-dsn` or `-dir` without `-project` turns the file off, and `gen`, `skill`, `analytics` and
+`version` never read it. `keel check` is the one command CI needs: every database's offline checks
+in file order (`migrate lint -all`, `migrate stamp -check` when `stamp` is set, `seed check`, and
+`seed inventory -check` once when `inventory` is set), all run and reported, exit 3 on problems and
+1 when a check could not run. It reads no URL, so CI needs no database secrets; `keel check
+-catalog` also checks the seed files against each database's catalog.
+
+```yaml
+version: 1                                   # required; the only version
+events:
+  contracts: contracts/events                # <event type>.json JSON Schemas emit payloads are checked against
+inventory: docs/seeds.md                     # keel seed inventory's default -out; keel check compares it
+databases:                                   # required; a name is a letter, then letters, digits, _ and -
+  identity:
+    url: postgres://${DB_USER}:${DB_PASSWORD}@${DB_HOST:-localhost}:5432/identity   # required
+    envFile: dev/identity.env                # dotenv read when present; the process environment wins
+    environment: ${APP_ENV:-development}     # production | staging | development | test: up marks it, a mismatch refuses
+    migrations:                              # required: the sources, in order
+      - {name: outbox, path: platform/outbox/migrations}
+      - {name: identity, path: services/identity/migrations, create: true}   # migrate create writes here
+    after: ["SELECT app_rls.reconcile()"]    # migrate.Options.After
+    ensure: ["SELECT app_rls.ensure()"]      # migrate.Options.Ensure
+    lockTimeout: 5s                          # "0" for none; default migrate.DefaultLockTimeout
+    retries: 3                               # 0 for none; default migrate.DefaultRetries
+    allowOutOfOrder: false
+    migrationsSchema: public                 # the schema of keel_migrations
+    stamp: services/identity/version_gen.go  # migrate stamp's file
+    schema: services/identity/keel.schema.json   # keel gen -manifest's file, which data seeds read
+    dump: docker exec pg pg_dump -U app -d {db}  # migrate squash's pg_dump, split on spaces
+    parallel: 4                              # seed transactions in flight
+    extensions: [pg_trgm, pgcrypto]          # doctor requires them
+    tenants:
+      columns: [organization_id, business_unit_id]      # keel.Config.TenantColumns
+      roots:                                 # a row of this table names a tenant: tenant column <- its column
+        organizations: {organization_id: id, business_unit_id: business_unit_id}
+      list: SELECT id, business_unit_id, name FROM organizations ORDER BY id   # tenant columns, then a name
+    seeds: services/identity/seeds           # reference and once seed files: every environment
+    fixtures: services/identity/fixtures     # fixture files: development and test only
+    logins:                                  # keel logins
+      - {user: "${APP_USER}", password: "${APP_PASSWORD}", grant: app_tenant, revoke: app_system}
+    lint: {requireAfter: true, tenantPolicies: true, rerunSafeIndexes: true}
+    outbox: {table: outbox_events, idPrefix: evt_, idColumn: id, type: type, payload: payload}
+    effects:                                 # what every seed writing these tables also does
+      - tables: [roles, role_grants]
+        perTenant: SELECT app_access_touch($1, $2)        # once per tenant written; $n are the tenant columns
+      - tables: [organizations]
+        emit:
+          type: identity.organization.changed.v1
+          on: [insert, update]               # default both
+          per: row                           # row (default): an event per row written; tenant: one per tenant written
+          payload:                           # any mapping: the event's JSON object, ${...} read in strings
+            organizationId: $row.id          # "$row.<column>", "$tenant.<column>", "$event.id|type|occurredAt" at any depth
+            source: {system: identity, region: "${REGION:-us}"}
+```
+
+- **`migrate create`** without `-source` writes into the source marked `create: true` (at most one
+  per database), or the only source; with several and none marked it refuses and names them.
+- **Paths** are relative to the file's directory and may not leave it, by `..`, an absolute path or
+  a symbolic link in any part of the path that exists.
+- **Interpolation.** String values read the environment: `${NAME}`, or `${NAME:-default}` when
+  NAME is unset or empty; `$$` is a literal `$`, and a `$` before anything else stays (`$1`). An
+  unset NAME without a default is a problem naming the key and its line. Values are interpolated
+  per database when it is used, and its `url`, `environment` and `logins` only when a command
+  needs them, so `keel -db identity` never needs another database's variables and `migrate lint`
+  or `seed check` never need the connection's secrets.
+- **The env file** is `KEY=VALUE` lines, with an optional `export`, `#` comment lines, single
+  quotes (kept as written) or double quotes (`\n`, `\t`, `\"`, `\\`), and a ` #` comment after an
+  unquoted value. A missing file reads as empty; a malformed line is a problem naming its line,
+  never its value.
+- **Problems.** Every problem of the file is reported at once, each as `file:line:col: key: what`:
+  unknown and repeated keys, values of the wrong kind, missing required keys, bad paths, durations,
+  environments, tenant columns listed twice or roots naming other columns, an emit without an
+  outbox, and for `logins` two logins (or a login and the URL's user) sharing a name.
+- **Lint.** `requireAfter` flags a migration statement that repeats one of `after` or `ensure`
+  (`migrate.RequireAfter`), `rerunSafeIndexes` a notx migration's `CREATE INDEX CONCURRENTLY`
+  without `IF NOT EXISTS` or `DROP INDEX CONCURRENTLY` without `IF EXISTS`
+  (`migrate.RerunSafeIndexes`), and `tenantPolicies` a `CREATE TABLE` without every tenant column
+  and without a `CREATE POLICY` on it in the same migration (`migrate.TenantPolicies`).
+  `--keel:lint_ignore after-automatic|notx-idempotent|tenant-rls` skips them in one migration.
 
 ### Live output
 
@@ -563,6 +740,12 @@ api:
   depends_on:
     trenova-db: { condition: service_completed_successfully }
 ```
+
+With a project file the deploy step needs no application binary: an image holding the prebuilt
+`keel`, the `keel.yaml`, the migrations, the seeds and the schema manifest runs
+`keel -db identity up` (or `keel up -all`), with `environment: production` in the file, or read
+from the deployment's variables, so no deploy can forget to mark production. Run `keel -db identity
+logins` once per credential change, as the migrator, to set the application's login roles.
 
 Kubernetes: `trenova-db up` as a Job (a Helm pre-upgrade hook), with servers using `RequireWait` so a pod
 that starts first waits instead of crash-looping.

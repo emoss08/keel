@@ -171,3 +171,44 @@ $$;
 		t.Fatal(d)
 	}
 }
+
+func TestRunDumpKeepsThePasswordOffTheCommandLine(t *testing.T) {
+	echo := []string{"sh", "-c", `printf 'arg %s\n' "$@"; printf 'env %s\n' "$PGPASSWORD"`, "pg_dump"}
+	cases := []struct {
+		name string
+		cmd  []string
+		dsn  string
+		args []string
+	}{
+		{"url", echo, "postgres://keel:s3cr%40t@db:5432/scratch?sslmode=disable",
+			[]string{"--dbname=postgres://keel@db:5432/scratch?sslmode=disable"}},
+		{"url query", echo, "postgres://keel@db/scratch?password=s3cr%40t&sslmode=disable",
+			[]string{"--dbname=postgres://keel@db/scratch?sslmode=disable"}},
+		{"keywords", echo, `host=db password='s3cr@t' user=keel dbname=scratch`,
+			[]string{"--dbname=host=db user=keel dbname=scratch"}},
+		{"keywords spaced", echo, `password = 's3cr@t' host=db`, []string{"--dbname=host=db"}},
+		{"placed", append(slices.Clone(echo), "-d", "{dsn}"), "postgresql://keel:s3cr%40t@db/scratch",
+			[]string{"-d", "postgresql://keel@db/scratch"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			out, err := runDump(t.Context(), c.cmd, c.dsn, "scratch")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var args []string
+			for line := range strings.Lines(out) {
+				if a, ok := strings.CutPrefix(strings.TrimSuffix(line, "\n"), "arg "); ok && !strings.HasPrefix(a, "--schema-only") &&
+					!strings.HasPrefix(a, "--no-") && !strings.HasPrefix(a, "--exclude-schema") {
+					args = append(args, a)
+				}
+			}
+			if strings.Contains(strings.Join(args, " "), "s3cr") || !slices.Equal(args, c.args) {
+				t.Errorf("pg_dump's arguments %q, want %q", args, c.args)
+			}
+			if !strings.Contains(out, "env s3cr@t\n") {
+				t.Errorf("the password does not reach pg_dump's environment:\n%s", out)
+			}
+		})
+	}
+}

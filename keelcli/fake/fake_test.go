@@ -177,6 +177,64 @@ func TestSeedPlanSelectionAndProduction(t *testing.T) {
 	}
 }
 
+func TestSeedDiffChangesNothing(t *testing.T) {
+	e := newFake(Options{Tenants: 10})
+	ctx := context.Background()
+	rs, err := e.Seeds().Diff(ctx, seedport.PlanOptions{Only: []string{"organization_role_permissions"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := slices.IndexFunc(rs, func(r seedport.Result) bool { return r.Seed.Name == "organization_role_permissions" })
+	if r := rs[i]; !r.Ran || r.Tenants != 10 || r.Inserted != 20 || r.Updated != 10 || !r.Truncated {
+		t.Fatalf("diff %+v", r)
+	}
+	plan, _ := e.Seeds().Plan(ctx, seedport.PlanOptions{})
+	if !plan[i].Reason.Runs() {
+		t.Fatal("the diff applied the seed")
+	}
+	if _, err := e.Seeds().Diff(ctx, seedport.PlanOptions{Only: []string{"nope"}}); err == nil {
+		t.Fatal("unknown seed accepted")
+	}
+	prod := newFake(Options{Environment: seedport.Production})
+	rs, err = prod.Seeds().Diff(ctx, seedport.PlanOptions{})
+	if !errors.Is(err, errRefused) || len(rs) != 11 || slices.ContainsFunc(rs, func(r seedport.Result) bool { return r.Ran }) {
+		t.Fatalf("production diff %v %+v", err, rs)
+	}
+	var r recorder[seedport.Event]
+	if err := prod.Seeds().Apply(ctx, seedport.ApplyOptions{}, r.add); !errors.Is(err, errRefused) || len(r.events) != 1 {
+		t.Fatalf("production apply %v %+v", err, r.events)
+	}
+}
+
+func TestSeedHistoryAndDeferral(t *testing.T) {
+	e := newFake(Options{Tenants: 10, FailSeed: true})
+	ctx := context.Background()
+	if _, err := e.Seeds().Plan(ctx, seedport.PlanOptions{SkipTenants: true, OnlyTenants: true}); err == nil {
+		t.Fatal("SkipTenants with OnlyTenants accepted")
+	}
+	var r recorder[seedport.Event]
+	if err := e.Seeds().Apply(ctx, seedport.ApplyOptions{}, r.add); err == nil {
+		t.Fatal("the failing seed applied")
+	}
+	h, err := e.Seeds().History(ctx, "", 2)
+	if err != nil || len(h) != 2 || h[0].Outcome != "failed" || h[0].Tenants != 4 || h[0].Inserted != 8 ||
+		h[1].Name != "organization_roles" || h[0].RunID != h[1].RunID {
+		t.Fatalf("history %v %+v", err, h)
+	}
+	if h, _ := e.Seeds().History(ctx, "us_states", 0); len(h) != 1 {
+		t.Fatalf("one seed's history %+v", h)
+	}
+	if _, err := e.Seeds().History(ctx, "", -1); err == nil {
+		t.Fatal("negative limit accepted")
+	}
+	plan, _ := e.Seeds().Plan(ctx, seedport.PlanOptions{OnlyTenants: true})
+	for _, p := range plan {
+		if p.Reason.Runs() != (p.Seed.Name == "organization_role_permissions") {
+			t.Fatalf("%s: %s", p.Seed.Name, p.Reason.Kind)
+		}
+	}
+}
+
 func TestTemplatesAndReset(t *testing.T) {
 	e := newFake(Options{})
 	m := e.Migrations()

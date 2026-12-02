@@ -177,6 +177,8 @@ func runningStatus(r row) string {
 		return fmt.Sprintf("lock timeout · retry %d", r.retries)
 	case r.statements > 0:
 		return fmt.Sprintf("statement %d/%d", r.statement, r.statements)
+	case r.tenants > 0 && r.changes != "":
+		return fmt.Sprintf("%s rows · %s", render.Count(r.rows), r.changes)
 	case r.tenants > 0:
 		return fmt.Sprintf("%s rows", render.Count(r.rows))
 	default:
@@ -200,6 +202,9 @@ func doneStatus(r row) string {
 	}
 	if r.retries > 0 {
 		parts = append(parts, render.Plural(r.retries, "retry", "retries"))
+	}
+	if r.changes != "" {
+		parts = append(parts, r.changes)
 	}
 	if len(parts) == 0 {
 		return "applied"

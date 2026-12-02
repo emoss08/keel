@@ -35,6 +35,11 @@ const (
 	Excluded
 	// Refused: the seed is a fixture and the database is marked production.
 	Refused
+	// OnceApplied: the once seed was applied; once seeds never run again.
+	OnceApplied
+	// Deferred: the seed would run, but Options.SkipTenants or Options.OnlyTenants leaves it for
+	// another run.
+	Deferred
 )
 
 // String returns the reason in lower case.
@@ -58,6 +63,10 @@ func (r Reason) String() string {
 		return "excluded"
 	case Refused:
 		return "refused"
+	case OnceApplied:
+		return "once applied"
+	case Deferred:
+		return "deferred"
 	}
 	return "unknown"
 }
@@ -103,6 +112,9 @@ type PlanItem struct {
 	// TenantsApplied is the number of tenants a PerTenant seed has applied with its current
 	// fingerprint, including those of an unfinished run.
 	TenantsApplied int
+	// Drifted reports that a fixture or once seed, which never runs again, was applied with
+	// another fingerprint than its current one; Changed and Detail say what changed.
+	Drifted bool
 }
 
 // Plan returns what Apply would do with opts, without writing anything or taking the lock.
@@ -123,18 +135,45 @@ func (gr *graph) plan(st *state, opts Options) (Plan, error) {
 	if err := checkEnv(opts.Environment, st.env); err != nil {
 		return Plan{}, err
 	}
+	if opts.SkipTenants && opts.OnlyTenants {
+		return Plan{}, errors.New("seed: SkipTenants and OnlyTenants cannot be combined")
+	}
 	included, forced, err := gr.selection(opts.Only, opts.Force)
 	if err != nil {
 		return Plan{}, err
 	}
 	production := st.env == Production || opts.Environment == Production
 	p := Plan{Environment: st.env, Seeds: make([]PlanItem, len(gr.seeds))}
+	deferred := map[*Seed]bool{}
 	for i, ps := range gr.seeds {
 		it := decide(ps, st.seeds[ps.seed.Name], included[ps.seed], forced[ps.seed], production)
 		it.TenantsApplied = st.tenants[tenantKey{ps.seed.Name, ps.fingerprint}]
+		if it.Run {
+			if detail := deferral(ps.seed, opts, deferred); detail != "" {
+				it.Reason, it.Run, it.Detail = Deferred, false, detail
+				deferred[ps.seed] = true
+			}
+		}
 		p.Seeds[i] = it
 	}
 	return p, nil
+}
+
+// deferral explains why a seed that would run is left for another run, or returns "" when it runs.
+// deferred holds the seeds deferred so far, which come first in dependency order.
+func deferral(s *Seed, opts Options, deferred map[*Seed]bool) string {
+	switch {
+	case opts.SkipTenants && s.PerTenant:
+		return "tenants deferred"
+	case opts.OnlyTenants && !s.PerTenant:
+		return "not per tenant; this run applies only tenants"
+	}
+	for _, a := range s.After {
+		if deferred[a] {
+			return "runs after deferred seed " + a.Name
+		}
+	}
+	return ""
 }
 
 // selection returns the seeds a run includes (those named in only and their After seeds, or every
@@ -185,10 +224,14 @@ func decide(p *prepared, s *stored, included, forced, production bool) PlanItem 
 		it.Reason, it.Detail = Refused, "fixtures never run against a production database"
 	case s == nil:
 		it.Reason, it.Detail = New, "never applied"
+	case p.seed.Kind == Once:
+		it.Reason, it.Detail = OnceApplied, "once seeds run once"
+		drift(&it, p, s)
 	case forced:
 		it.Reason, it.Detail = Forced, "forced"
 	case p.seed.Kind == Fixture:
 		it.Reason, it.Detail = FixtureApplied, "fixtures run once"
+		drift(&it, p, s)
 	case s.fingerprint == p.fingerprint:
 		it.Reason, it.Detail = UpToDate, "fingerprint unchanged"
 	default:
@@ -196,6 +239,17 @@ func decide(p *prepared, s *stored, included, forced, production bool) PlanItem 
 	}
 	it.Run = it.Reason.Runs()
 	return it
+}
+
+// drift marks a seed that never runs again as drifted when its fingerprint changed since it ran.
+func drift(it *PlanItem, p *prepared, s *stored) {
+	if s.fingerprint == p.fingerprint {
+		return
+	}
+	var detail string
+	it.Drifted = true
+	_, it.Changed, detail = changes(p, s)
+	it.Detail += "; changed since applied: " + detail
 }
 
 // changes explains why a seed's fingerprint differs from the stored one. Every change is named in

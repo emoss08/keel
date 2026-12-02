@@ -1,6 +1,7 @@
 package keelcli
 
 import (
+	"cmp"
 	"context"
 	"flag"
 	"fmt"
@@ -71,29 +72,48 @@ func noArgs(name string, args []string) error {
 func setupUp(fs *flag.FlagSet) runner {
 	to := fs.String("to", "", "stop after migration `version`; seeds are not applied")
 	dry := fs.Bool("dry-run", false, "print what would run, with the SQL, instead of running it")
-	env := fs.String("env", "", "mark an unmarked database with environment `name`, and refuse one marked otherwise")
+	env := fs.String("env", "", "mark an unmarked database with environment `name`, and refuse one marked otherwise (default App.Environment, which it must not contradict)")
+	tenants := fs.String("tenants", "apply", "`mode` for per-tenant seeds: apply, or defer to leave their tenants for seed apply -tenants-only")
 	return func(ctx context.Context, s *session, args []string) error {
 		if err := noArgs("up", args); err != nil {
 			return err
 		}
-		if *env != "" {
-			if err := s.markEnvironment(ctx, seedport.Environment(*env)); err != nil {
+		skip, err := deferTenants(*tenants)
+		if err != nil {
+			return err
+		}
+		mark := *env
+		switch {
+		case mark == "":
+			mark = string(s.app.Environment)
+		case s.app.Environment != "" && mark != string(s.app.Environment):
+			return Usagef("keelcli: up -env %s: the application declares this database %s; change that, not -env",
+				mark, s.app.Environment)
+		}
+		if mark != "" {
+			if err := s.markEnvironment(ctx, seedport.Environment(mark), *dry); err != nil {
 				return err
 			}
 		}
 		withSeeds := s.hasSeeds() && *to == ""
 		if *dry {
-			return s.dryRun(ctx, *to, withSeeds)
+			var seeds *seedport.PlanOptions
+			if withSeeds {
+				seeds = &seedport.PlanOptions{SkipTenants: skip}
+			}
+			return s.dryRun(ctx, *to, seeds)
 		}
 		jobs := []live.Job{live.MigrationJob(s.migrations(), migrateport.UpOptions{To: *to})}
 		if withSeeds {
-			jobs = append(jobs, live.SeedJob(s.seeds(), seedport.ApplyOptions{}))
+			jobs = append(jobs, live.SeedJob(s.seeds(), seedport.ApplyOptions{SkipTenants: skip}))
 		}
 		return s.runJobs(ctx, jobs)
 	}
 }
 
-func (s *session) markEnvironment(ctx context.Context, env seedport.Environment) error {
+// markEnvironment marks an unmarked database with env and refuses one marked otherwise; a dry
+// run refuses alike but marks nothing.
+func (s *session) markEnvironment(ctx context.Context, env seedport.Environment, dry bool) error {
 	envs := s.environments()
 	if envs == nil {
 		return Usagef("keelcli: -env needs App.Config or a seed engine, which record the mark")
@@ -106,6 +126,9 @@ func (s *session) markEnvironment(ctx context.Context, env seedport.Environment)
 	case env:
 		return nil
 	case "":
+		if dry {
+			return s.say(render.Muted, "Would mark the database as %s.", env)
+		}
 		if err := envs.MarkEnvironment(ctx, env); err != nil {
 			return fmt.Errorf("keelcli: mark environment: %w", err)
 		}
@@ -115,14 +138,16 @@ func (s *session) markEnvironment(ctx context.Context, env seedport.Environment)
 	}
 }
 
-func (s *session) dryRun(ctx context.Context, to string, withSeeds bool) error {
+// dryRun prints the migration plan with its SQL and, when seedOpts is not nil, the seed plan.
+func (s *session) dryRun(ctx context.Context, to string, seedOpts *seedport.PlanOptions) error {
 	plan, err := s.migrations().Plan(ctx, migrateport.PlanOptions{To: to})
 	if err != nil {
 		return err
 	}
+	withSeeds := seedOpts != nil
 	var seeds []seedport.PlanItem
 	if withSeeds {
-		if seeds, err = s.seeds().Plan(ctx, seedport.PlanOptions{}); err != nil {
+		if seeds, err = s.seeds().Plan(ctx, *seedOpts); err != nil {
 			return err
 		}
 	}
@@ -149,7 +174,7 @@ func setupMigrateUp(fs *flag.FlagSet) runner {
 			return err
 		}
 		if *dry {
-			return s.dryRun(ctx, *to, false)
+			return s.dryRun(ctx, *to, nil)
 		}
 		return s.runJobs(ctx, []live.Job{live.MigrationJob(s.migrations(), migrateport.UpOptions{To: *to})})
 	}
@@ -235,7 +260,7 @@ func parseCreateKind(s string) (migrateport.CreateKind, error) {
 
 func setupMigrateCreate(fs *flag.FlagSet) runner {
 	kindFlag := fs.String("kind", "", "`kind` of migration: tx (the default), notx or repeatable")
-	source := fs.String("source", "", "write into the directory of source `name` (default the first)")
+	source := fs.String("source", "", "write into the directory of source `name` (default App.CreateSource, or the only source)")
 	return func(ctx context.Context, s *session, args []string) error {
 		if len(args) > 1 {
 			return Usagef("keelcli: migrate create takes one name, got %q", strings.Join(args, " "))
@@ -259,7 +284,11 @@ func setupMigrateCreate(fs *flag.FlagSet) runner {
 		if err := prompt.ValidateName(name); err != nil {
 			return Usagef("keelcli: migration name %q: %v", name, err)
 		}
-		created, err := s.migrations().Create(ctx, migrateport.CreateRequest{Name: name, Kind: kind, Source: *source})
+		src, err := s.createSource(*source)
+		if err != nil {
+			return err
+		}
+		created, err := s.migrations().Create(ctx, migrateport.CreateRequest{Name: name, Kind: kind, Source: src})
 		if err != nil {
 			return err
 		}
@@ -268,6 +297,21 @@ func setupMigrateCreate(fs *flag.FlagSet) runner {
 			return p.Paint(render.OK, "Created ") + created.Path + "\n"
 		})
 	}
+}
+
+// createSource is the source migrate create writes into: the one -source names, else
+// App.CreateSource, else the only directory's. With several directories and neither, it is a
+// usage error naming them, since a guess would put the migration in the wrong source.
+func (s *session) createSource(flag string) (string, error) {
+	if src := cmp.Or(flag, s.app.CreateSource); src != "" || len(s.app.Dirs) < 2 {
+		return src, nil
+	}
+	names := make([]string, len(s.app.Dirs))
+	for i, d := range s.app.Dirs {
+		names[i] = cmp.Or(d.Name, "default")
+	}
+	return "", Usagef("keelcli: migrate create: the migrations have several sources (%s): name one with -source",
+		strings.Join(names, ", "))
 }
 
 func setupMigrateSquash(fs *flag.FlagSet) runner {

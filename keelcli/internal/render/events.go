@@ -124,7 +124,11 @@ func (l *Lines) Seed(e seedport.Event) {
 			l.printf("seed", "%s %s  %s after %s: %v", step(e.Index, e.Total), e.Seed.Name, outcome(e.Err), Duration(e.Duration), e.Err)
 			return
 		}
-		l.printf("seed", "%s %s  %s in %s", step(e.Index, e.Total), e.Seed.Name, Plural(int(e.Rows), "row", "rows"), Duration(e.Duration))
+		rows := Plural(int(e.Rows), "row", "rows")
+		if c := Changes(e.Inserted, e.Updated, e.Deleted); c != "" {
+			rows += " (" + c + ")"
+		}
+		l.printf("seed", "%s %s  %s in %s", step(e.Index, e.Total), e.Seed.Name, rows, Duration(e.Duration))
 	case seedport.RunEnd:
 		if e.Err != nil {
 			l.printf("seed", "stopped after %s, %s applied: %v", Duration(e.Duration), Plural(e.Total, "seed", "seeds"), e.Err)

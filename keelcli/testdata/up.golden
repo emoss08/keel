@@ -30,15 +30,16 @@ seed    organization_roles runs: new
 seed    organization_role_permissions runs: code changed
 seed    document_template_starters runs: version changed
 seed    system_agent_definitions skips: up to date
+seed    backfill_rate_currency skips: once applied
 seed    test_organizations runs: new
 seed    workers runs: new
 seed    shipments runs: new
 lock    waiting for the seed lock
 lock    seed lock acquired after 400ms
 seed    [1/7] hazmat_references  reference
-seed    [1/7] hazmat_references  3,121 rows in 1.4s
+seed    [1/7] hazmat_references  3,121 rows (+17 ~2 -1) in 1.4s
 seed    [2/7] organization_roles  reference
-seed    [2/7] organization_roles  24 rows in 310ms
+seed    [2/7] organization_roles  24 rows (+24 ~0 -0) in 310ms
 seed    [3/7] organization_role_permissions  reference · 9,000 tenants
 seed    [3/7] organization_role_permissions  tenants 900/9,000
 seed    [3/7] organization_role_permissions  tenants 1,800/9,000
@@ -50,13 +51,13 @@ seed    [3/7] organization_role_permissions  tenants 6,300/9,000
 seed    [3/7] organization_role_permissions  tenants 7,200/9,000
 seed    [3/7] organization_role_permissions  tenants 8,100/9,000
 seed    [3/7] organization_role_permissions  tenants 9,000/9,000
-seed    [3/7] organization_role_permissions  216,000 rows in 7.0s
+seed    [3/7] organization_role_permissions  216,000 rows (+18,000 ~9,000 -0) in 7.0s
 seed    [4/7] document_template_starters  reference
-seed    [4/7] document_template_starters  12 rows in 450ms
+seed    [4/7] document_template_starters  12 rows (+0 ~1 -0) in 450ms
 seed    [5/7] test_organizations  fixture
-seed    [5/7] test_organizations  3 rows in 520ms
+seed    [5/7] test_organizations  3 rows (+3 ~0 -0) in 520ms
 seed    [6/7] workers  fixture
-seed    [6/7] workers  240 rows in 900ms
+seed    [6/7] workers  240 rows (+240 ~0 -0) in 900ms
 seed    [7/7] shipments  fixture
-seed    [7/7] shipments  12,000 rows in 2.2s
+seed    [7/7] shipments  12,000 rows (+12,000 ~0 -0) in 2.2s
 seed    done: 7 seeds applied in 13.2s

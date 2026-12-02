@@ -3,6 +3,7 @@ package fake
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"slices"
 	"time"
 
 	"github.com/emoss08/keel/keelcli/migrateport"
@@ -102,15 +103,22 @@ type migration struct {
 	script          script
 }
 
+// seedScript is what a run of a seed does: rows it touches, of which it inserts, updates and
+// deletes some, and the changes a diff lists. A per-tenant seed does it for every tenant.
 type seedScript struct {
 	duration time.Duration
 	rows     int64
+	inserted int64
+	updated  int64
+	deleted  int64
+	changes  []seedport.Change
 	failAt   int
 }
 
 type seed struct {
 	s           seedport.Seed
 	reason      seedport.Reason
+	drifted     bool
 	applied     bool
 	appliedAt   time.Time
 	duration    time.Duration
@@ -195,34 +203,57 @@ func demoSeeds(now time.Time, opts Options) []*seed {
 	fix := func(name, desc string, after []string, perTenant bool) seedport.Seed {
 		return seedport.Seed{Name: name, Kind: seedport.Fixture, Description: desc, After: after, PerTenant: perTenant}
 	}
+	ins := func(table string, keys ...string) []seedport.Change {
+		out := make([]seedport.Change, len(keys))
+		for i, k := range keys {
+			out[i] = seedport.Change{Table: table, Action: seedport.Insert, Key: table + "/" + k}
+		}
+		return out
+	}
 	upToDate := seedport.Reason{Kind: seedport.UpToDate}
 	ss := []*seed{
 		{s: ref("us_states", "US states and territories", nil, false), reason: upToDate, applied: true,
 			rows: 56, script: seedScript{duration: 80 * time.Millisecond, rows: 56}},
 		{s: ref("hazmat_references", "DOT hazardous materials table", nil, false),
 			reason:  seedport.Reason{Kind: seedport.InputChanged, Inputs: []string{"data/hazmat.yaml"}},
-			applied: true, rows: 3104, script: seedScript{duration: 1400 * time.Millisecond, rows: 3121}},
+			applied: true, rows: 3104, script: seedScript{duration: 1400 * time.Millisecond, rows: 3121, inserted: 17,
+				updated: 2, deleted: 1, changes: append(ins("hazmat_references", "UN3549", "UN3550"),
+					seedport.Change{Table: "hazmat_references", Action: seedport.Update, Key: "hazmat_references/UN1203",
+						Columns: []string{"packing_group", "erg_guide"}},
+					seedport.Change{Table: "hazmat_references", Action: seedport.Update, Key: "hazmat_references/UN1993",
+						Columns: []string{"proper_shipping_name"}},
+					seedport.Change{Table: "hazmat_references", Action: seedport.Delete, Key: "hazmat_references/NA9037"})}},
 		{s: ref("ifta_jurisdictions", "IFTA member jurisdictions", []string{"us_states"}, false),
 			reason: upToDate, applied: true, rows: 68,
 			script: seedScript{duration: 60 * time.Millisecond, rows: 68}},
 		{s: ref("organization_roles", "Built-in roles", nil, false),
-			reason: seedport.Reason{Kind: seedport.New}, script: seedScript{duration: 310 * time.Millisecond, rows: 24}},
+			reason: seedport.Reason{Kind: seedport.New}, script: seedScript{duration: 310 * time.Millisecond, rows: 24,
+				inserted: 24, changes: ins("roles", "administrator", "dispatcher", "driver", "billing")}},
 		{s: ref("organization_role_permissions", "Permission sync for every role", []string{"organization_roles"}, true),
 			reason:  seedport.Reason{Kind: seedport.CodeChanged},
 			applied: true, rows: 211000, tenants: opts.Tenants,
-			script: seedScript{duration: 7 * time.Second, rows: 24, failAt: failAt(opts)}},
+			script: seedScript{duration: 7 * time.Second, rows: 24, inserted: 2, updated: 1, failAt: failAt(opts)}},
 		{s: ref("document_template_starters", "Starter document templates", []string{"organization_roles"}, false),
 			reason:  seedport.Reason{Kind: seedport.VersionChanged},
-			applied: true, rows: 12, script: seedScript{duration: 450 * time.Millisecond, rows: 12}},
+			applied: true, rows: 12, script: seedScript{duration: 450 * time.Millisecond, rows: 12, updated: 1,
+				changes: []seedport.Change{{Table: "document_templates", Action: seedport.Update,
+					Key: "document_templates/bill-of-lading", Columns: []string{"body"}}}}},
 		{s: ref("system_agent_definitions", "System agent definitions", nil, false), reason: upToDate,
 			applied: true, rows: 9, script: seedScript{duration: 40 * time.Millisecond, rows: 9}},
+		{s: seedport.Seed{Name: "backfill_rate_currency", Kind: seedport.Once,
+			Description: "Sets the currency of rates created before multi-currency"},
+			reason: seedport.Reason{Kind: seedport.OnceApplied}, applied: true, rows: 1840,
+			script: seedScript{duration: 900 * time.Millisecond, rows: 1840, updated: 1840}},
 		{s: fix("test_organizations", "Development organizations", []string{"organization_roles"}, false),
-			reason: seedport.Reason{Kind: seedport.New}, script: seedScript{duration: 520 * time.Millisecond, rows: 3}},
+			reason: seedport.Reason{Kind: seedport.New}, script: seedScript{duration: 520 * time.Millisecond, rows: 3,
+				inserted: 3, changes: ins("organizations", "trenova-logistics", "trenova-transportation", "acme-freight")}},
 		{s: fix("workers", "Drivers and dispatchers", []string{"test_organizations"}, false),
-			reason: seedport.Reason{Kind: seedport.New}, script: seedScript{duration: 900 * time.Millisecond, rows: 240}},
+			reason: seedport.Reason{Kind: seedport.New}, script: seedScript{duration: 900 * time.Millisecond, rows: 240,
+				inserted: 240}},
 		{s: fix("shipments", "Shipments with stops and moves",
 			[]string{"workers", "ifta_jurisdictions"}, false),
-			reason: seedport.Reason{Kind: seedport.New}, script: seedScript{duration: 2200 * time.Millisecond, rows: 12000}},
+			reason: seedport.Reason{Kind: seedport.New}, script: seedScript{duration: 2200 * time.Millisecond, rows: 12000,
+				inserted: 12000}},
 	}
 	for _, s := range ss {
 		if s.applied {
@@ -233,7 +264,37 @@ func demoSeeds(now time.Time, opts Options) []*seed {
 			}
 		}
 	}
+	if opts.Drift {
+		once := ss[7]
+		once.drifted = true
+		once.reason.Inputs = []string{"backfills/rate_currency.sql"}
+	}
 	return ss
+}
+
+// demoHistory is the recorded run of every applied seed.
+func demoHistory(ss []*seed) []seedport.HistoryEntry {
+	var out []seedport.HistoryEntry
+	for _, s := range ss {
+		if !s.applied {
+			continue
+		}
+		e := seedport.HistoryEntry{
+			RunID: s.appliedAt.UTC().Format("20060102T150405Z") + "-7k2m9xqa", Name: s.s.Name, Kind: s.s.Kind.String(),
+			Fingerprint: checksum(s.s.Name)[:16], Environment: "development", Revision: "4f1c2ab",
+			Version: "v0.12.0", Outcome: "applied", StartedAt: s.appliedAt, Duration: s.duration, Rows: s.rows,
+			Inserted: s.rows,
+		}
+		if s.s.Kind == seedport.Once {
+			e.Inserted, e.Updated = 0, s.rows
+		}
+		if s.s.PerTenant {
+			e.Tenants = s.tenantsDone
+		}
+		out = append(out, e)
+	}
+	slices.Reverse(out)
+	return out
 }
 
 func failAt(opts Options) int {

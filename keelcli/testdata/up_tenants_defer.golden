@@ -1,0 +1,38 @@
+migrate [1/4] 20261025110000_edi_partner_index  core · notx · lock_timeout 2s
+migrate [1/4] 20261025110000_edi_partner_index  statement 1/2
+migrate [1/4] 20261025110000_edi_partner_index  statement 2/2
+migrate [1/4] 20261025110000_edi_partner_index  applied in 4s
+migrate [2/4] 20261025120000_rate_tables  core
+migrate [2/4] 20261025120000_rate_tables  applied in 640ms
+migrate [3/4] 20261026080000_backfill_rate_currency  core · go
+migrate [3/4] 20261026080000_backfill_rate_currency  applied in 2.6s
+migrate [4/4] R_tenant_rls_helpers  core · repeatable
+migrate [4/4] R_tenant_rls_helpers  applied in 90ms
+migrate after statement 1/1 in 12ms
+migrate done: 4 migrations applied in 7.3s
+seed    us_states skips: up to date
+seed    hazmat_references runs: input changed (data/hazmat.yaml)
+seed    ifta_jurisdictions skips: up to date
+seed    organization_roles runs: new
+seed    organization_role_permissions skips: deferred
+seed    document_template_starters runs: version changed
+seed    system_agent_definitions skips: up to date
+seed    backfill_rate_currency skips: once applied
+seed    test_organizations runs: new
+seed    workers runs: new
+seed    shipments runs: new
+lock    waiting for the seed lock
+lock    seed lock acquired after 400ms
+seed    [1/6] hazmat_references  reference
+seed    [1/6] hazmat_references  3,121 rows (+17 ~2 -1) in 1.4s
+seed    [2/6] organization_roles  reference
+seed    [2/6] organization_roles  24 rows (+24 ~0 -0) in 310ms
+seed    [3/6] document_template_starters  reference
+seed    [3/6] document_template_starters  12 rows (+0 ~1 -0) in 450ms
+seed    [4/6] test_organizations  fixture
+seed    [4/6] test_organizations  3 rows (+3 ~0 -0) in 520ms
+seed    [5/6] workers  fixture
+seed    [5/6] workers  240 rows (+240 ~0 -0) in 900ms
+seed    [6/6] shipments  fixture
+seed    [6/6] shipments  12,000 rows (+12,000 ~0 -0) in 2.2s
+seed    done: 6 seeds applied in 6.2s

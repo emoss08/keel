@@ -37,6 +37,10 @@ type Options struct {
 	// Acronyms are the words labels write in capitals (PRO, BOL, SCAC). Defaults to ID, URL, API,
 	// JSON and UUID.
 	Acronyms []string
+	// Manifest, when set, is the path of the schema manifest to write too (keel.schema.json): every
+	// generated table as schema.NewManifest describes it, for data seeds and other tools that work
+	// without the Go code. A relative path is relative to Dir.
+	Manifest string
 }
 
 // File is one generated file.
@@ -192,6 +196,13 @@ func Generate(o Options) ([]File, error) {
 		return nil, err
 	}
 	files = append(files, File{Path: filepath.Join(modRoot, tablesRel, "keel_gen.go"), Content: tables})
+	if o.Manifest != "" {
+		f, err := manifestFile(o, models)
+		if err != nil {
+			return nil, err
+		}
+		files = append(files, f)
+	}
 	return files, nil
 }
 
