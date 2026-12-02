@@ -26,7 +26,7 @@ services/identity/internal/database/
   migrations/*.sql                          unchanged
   seeds/*.yaml                              reference and once-only data (ships)
   fixtures/*.yaml                           development data (never ships)
-  keel.schema.json                          written by keel gen
+  keel.schema.json                          written by keel gen; data seeds and keel verify read it
 ```
 
 `go tool keel` (pinned in the repository's `tools/go.mod`) runs it; Go caches the binary, so it is
@@ -201,10 +201,16 @@ that creates the organization: the same files, the same statements, for one tena
 
 ## Tests
 
-`keeltest` builds one template per database and seed plan (migrations, reference seeds, optionally
-fixtures), keyed by their fingerprints, and clones it per test. `keeltest.Idempotent` applies the
-reference seeds twice and asserts the second run changes nothing. `keeltest.Rows` reads seeded rows
-as typed values for domain validation.
+Implemented. `keeltest.Database(t, ctx, opts)` (and `keeltest.Clone`, which returns the DSN) builds
+one template per database and seed plan (migrations, reference and once seeds, and fixtures with
+`Fixtures`) through `migrate.Template`, keyed by the migrations' fingerprint and every applied seed's
+fingerprint (`seed.Registry.Fingerprints`), and clones it per test, dropping the clone when the test
+ends. Concurrent first use builds once (an advisory lock), later runs reuse it, and a changed
+migration or seed builds a new one. It takes any `seed.Registry`, so a `seedfile.Set`'s
+`Registry()` plugs in without keeltest importing the project code. `keeltest.Idempotent` applies
+the reference seeds twice and asserts the second run changes nothing. `keeltest.Rows(t, ctx, db,
+table)` reads every row of a generated table as its row type, in primary key order, for domain
+validation.
 
 ## Go seeds
 

@@ -29,6 +29,9 @@ type writer struct {
 	tenants []*seed.Tenant
 	events  []event
 	touched []map[string][]string
+	// outboxTenant reports whether the outbox table has every tenant column, which each event
+	// then fills from its tenant.
+	outboxTenant bool
 }
 
 // unit is one row a statement writes: a row for a tenant (nil outside perTenant seeds), with the
@@ -59,11 +62,19 @@ func (s *Set) apply(ctx context.Context, run *seed.Run, f *seedFile, tenants []*
 			names = append(names, g.table)
 		}
 	}
+	ob := s.fx.outbox
+	if s.fx.emits && !slices.Contains(names, ob.Table) {
+		names = append(names, ob.Table)
+	}
 	cat, err := loadCatalog(ctx, w.db, names)
 	if err != nil {
 		return err
 	}
 	w.cat = cat
+	if s.fx.emits && cat[ob.Table] != nil && len(s.cfg.Tenants.Columns) > 0 {
+		_, missing := tenantSource(Tenants{Columns: s.cfg.Tenants.Columns}, ob.Table, cat[ob.Table].has)
+		w.outboxTenant = missing == ""
+	}
 	if err := w.checkTables(); err != nil {
 		return err
 	}
@@ -129,10 +140,8 @@ func (w *writer) checkTenantColumns(at pos, ct *catTable) error {
 	if len(w.set.fx.byTable[ct.name]) == 0 {
 		return nil
 	}
-	for _, c := range w.set.cfg.Tenants.Columns {
-		if ct.byName[c] == nil {
-			return errorAt(at, "%s has no tenant column %s, which its per-tenant effects need", ct.name, c)
-		}
+	if _, missing := tenantSource(w.set.cfg.Tenants, ct.name, ct.has); missing != "" {
+		return errorAt(at, "%s has no tenant column %s, which its per-tenant effects need", ct.name, missing)
 	}
 	return nil
 }
@@ -147,6 +156,12 @@ func (w *writer) checkTables() error {
 		}
 		if err := w.checkTenantColumns(b.at, ct); err != nil {
 			return err
+		}
+		if len(w.set.fx.rows[b.table]) > 0 && w.outboxTenant {
+			if _, missing := tenantSource(w.set.cfg.Tenants, b.table, ct.has); missing != "" {
+				return errorAt(b.at, "%s has no tenant column %s, which the events its rows emit need: the outbox %s "+
+					"is scoped by tenant", b.table, missing, w.set.fx.outbox.Table)
+			}
 		}
 		for _, em := range w.set.fx.rows[b.table] {
 			for _, c := range em.payload.columns() {
@@ -304,7 +319,7 @@ func (w *writer) statement(ctx context.Context, g *group, units []unit) error {
 		w.run.Change(seed.Change{Table: g.b.table, Action: action, Key: labels[r.Ord], Columns: r.Changed})
 		w.touch(g.b.table, r.Tenant)
 		if r.Row != nil {
-			if err := w.emitRow(g.b, units[r.Ord].r.at, action, r.Row, labels[r.Ord]); err != nil {
+			if err := w.emitRow(g.b, units[r.Ord].r.at, action, r.Row, r.Tenant, labels[r.Ord]); err != nil {
 				return err
 			}
 		}

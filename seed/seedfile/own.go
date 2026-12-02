@@ -205,8 +205,9 @@ func (w *writer) ownTable(ctx context.Context, t *ownTable) error {
 		match[i] = "d." + k.quoted + " IS NOT DISTINCT FROM p." + k.quoted
 	}
 	tuple := "NULL::text[]"
-	if len(w.set.fx.byTable[t.table]) > 0 {
-		tuple = tenantTuple("d", w.set.cfg.Tenants.Columns, ct)
+	if src, missing := tenantSource(w.set.cfg.Tenants, t.table, ct.has); len(w.set.fx.byTable[t.table]) > 0 &&
+		missing == "" {
+		tuple = tenantTuple("d", src, ct)
 	}
 	q := `WITH cur AS (SELECT c.t, c.k FROM jsonb_to_recordset($3::jsonb) AS c(t text, k jsonb)),
 gone AS (DELETE FROM keel_seed_rows r WHERE r.seed = $1 AND r.tbl = $2 AND r.tenant = ANY($4::text[])

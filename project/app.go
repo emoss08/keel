@@ -35,7 +35,8 @@ func App(p *Project, db *Database) (keelcli.App, error) {
 
 // MigrationsApp builds the keelcli.App for db without its data seeds: its connection, migrations,
 // migrator options, lint rules, environment mark and tenants, all the migrate commands need, so
-// they run while a seed file does not load. The connection URL is read when a command first needs
+// they run while a seed file does not load, and its schema manifest, which verify compares with the
+// database (read only when verify runs). The connection URL is read when a command first needs
 // the database, so commands that need none (migrate create, migrate lint -all, migrate stamp) run
 // without its variables.
 func MigrationsApp(p *Project, db *Database) (keelcli.App, error) {
@@ -53,6 +54,7 @@ func MigrationsApp(p *Project, db *Database) (keelcli.App, error) {
 			AllowOutOfOrder: db.AllowOutOfOrder, After: db.After, Ensure: db.Ensure,
 		},
 		Stamp:       p.Abs(db.Stamp),
+		Manifest:    p.Abs(db.Schema),
 		Dump:        db.Dump,
 		Lint:        db.lintRules(),
 		Parallel:    db.Parallel,

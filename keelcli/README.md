@@ -89,7 +89,8 @@ keelcli.Main(keelcli.App{
 | `Environment` | the environment `up` marks the database with and refuses another mark against; `up -env` may only repeat it (another value is a usage error naming both), empty marks nothing. When it is production, destructive commands refuse the database as production whatever its mark says |
 | `Revision` | the repository revision recorded with every seed run (`keel_seed_runs`), beside `Version` |
 | `Extensions` | the extensions `doctor` requires |
-| `Tables` | the application's generated tables (`keeltables.All`), which `verify` compares with the database; without it there is no `verify` |
+| `Tables` | the application's generated tables (`keeltables.All`), which `verify` compares with the database |
+| `Manifest` | the path of a schema manifest (`keel gen -manifest`), whose tables `verify` compares when `Tables` is nil (the prebuilt `keel` sets it from `schema:` in `keel.yaml`); without `Tables` or `Manifest` there is no `verify` |
 | `Commands` | the application's own commands; a two-word name (`seed check`) joins the group its first word names, and an application command needs no migrations |
 | `Flags`, `Setup` | global flags of the application and the hook that finishes the `App` from them once the command line is parsed (the `keel` command uses them for `-dsn` and `-dir`) |
 | `Engines` | replaces any engine keelcli would build, as the tests and the demo do with package `fake` |
@@ -151,9 +152,9 @@ file: `keel -db identity up`. `project.App` builds the `App` from the database's
 connection (`url`, read when a command first needs it, so `migrate create` and `migrate lint` work
 without its variables), the migration sources, `after`/`ensure`, the migrator options, the stamp
 file, the dump command, the lint rules the file switches on, the environment `up` marks the
-database with, the tenants (`tenants.list`) and the data seeds (package `seed/seedfile`: the
-`seeds` directory always, the `fixtures` directory only when the environment is development or
-test). The seed history records keel's version and the project's `git rev-parse HEAD`.
+database with, the tenants (`tenants.list`), the schema manifest `verify` compares
+(`schema`) and the data seeds (package `seed/seedfile`: the `seeds` directory always, the
+`fixtures` directory only when the environment is development or test). The seed history records keel's version and the project's `git rev-parse HEAD`.
 
 ```sh
 keel -db identity up                     # migrate, then apply seeds; marks the database with environment
@@ -163,14 +164,18 @@ keel -db identity migrate create add_holds
 keel -db identity logins                 # create or update the login roles, passwords as SCRAM verifiers
 keel seed check -all                     # the seed files, and each reachable database's catalog
 keel seed inventory                      # a Markdown table of every database's seeds, to keel.yaml's inventory
+keel -db identity verify                 # the live catalog against the schema manifest, as keel.Verify; exit 3 on drift
+keel verify -all -json                   # every database with a schema manifest
 keel check                               # CI: every offline check of every database; no URL is read
-keel check -catalog                      # and the seed files against each database's catalog
+keel check -catalog                      # and verify, and the seed files against each database's catalog
 ```
 
 `-db name` chooses the database; a file with one database needs none, and `help` and the
 console take the first when none is named. `-all` runs `up`,
-`migrate status`, `seed status`, `seed plan` and `seed check` against every database in file order
-and stops at the first that fails (`migrate lint -all` keeps its own meaning). `migrate create`
+`migrate status`, `seed status`, `seed plan`, `seed check` and `verify` against every database in
+file order and stops at the first that fails or finds problems (`migrate lint -all` keeps its own
+meaning; `verify -all` passes over a database without `schema`, which `-db` refuses as a usage
+error). `migrate create`
 writes into the source marked `create: true`, or the only one; `seed inventory` covers every
 database and needs no `-db`. `gen`, `skill`,
 `analytics` and `version` never read the project, so `keel gen -manifest` runs while a stale
@@ -184,10 +189,11 @@ The project's own commands:
 | `logins` | creates each `logins` role of the database, or brings an existing one back to a plain login (no SUPERUSER, CREATEDB, CREATEROLE, REPLICATION or BYPASSRLS) with the new password, then grants `grant` and revokes `revoke`, all in one transaction. The password is sent as a SCRAM-SHA-256 verifier computed by keel, so it never reaches the server or its logs. Two logins, or a login and the URL's user, may not share a name. Run it as the migrator with CREATEROLE; it is safe to run again |
 | `seed check` | loads the seed and fixture files as `up` would, against the schema manifest, and checks them against the database's catalog when it is reachable (saying why it was not otherwise); exits 3 on problems |
 | `seed inventory [-out path] [-check]` | writes a Markdown section per database with a row per seed (reference, once and fixture): name, kind, per tenant, tables, description, to `-out` or the file's `inventory`. `-check` exits 3 when the file differs |
-| `check [-catalog]` | for CI, every database in file order (each headed like `-all`) or `-db`'s: `migrate lint -all`, `migrate stamp -check` when `stamp` is set, `seed check` without opening the database, and once per run `seed inventory -check` when `inventory` is set. Every check runs and reports; exits 1 when one could not run, else 3 when one found problems. It reads no URL, so CI needs no database secrets; `-catalog` also checks the seed files against each database's catalog, and a database it cannot reach is a failure |
+| `check [-catalog]` | for CI, every database in file order (each headed like `-all`) or `-db`'s: `migrate lint -all`, `migrate stamp -check` when `stamp` is set, `seed check` without opening the database, and once per run `seed inventory -check` when `inventory` is set. Every check runs and reports; exits 1 when one could not run, else 3 when one found problems. It reads no URL, so CI needs no database secrets; `-catalog` also runs `verify` when `schema` is set and checks the seed files against each database's catalog, and a database it cannot reach is a failure |
 
 **Without a project file**, or with `-dsn` or `-dir` given, `keel` runs over the migrations its
-flags name, for applications without seeds. `keel` with no arguments in a terminal opens the
+flags name, for applications without seeds; it has no `verify`, which needs a project's schema
+manifest or an application's own binary with `Tables`. `keel` with no arguments in a terminal opens the
 console with migrations, templates, lint and doctor:
 
 ```sh
@@ -298,7 +304,7 @@ database), and the application's own. A command's flags may follow its arguments
 | `reset [-admin dsn]` | recreate the database from the current template, building it first, keeping the environment mark (confirms; never on production) |
 | `template` / `template build` / `template prune` | list, build (migrations and reference seeds), or drop the application's stale templates (prune confirms); each takes `-admin` |
 | `doctor` | connection, server, `plan_cache_mode`, extensions, migrations, templates, environment, lock holders and long queries; exits 3 when a check fails |
-| `verify` | compare the models (`App.Tables`) with the database through `keel.Verify`: missing tables and columns, primary keys, nullability, generated columns, types, join tables and relation keys, each with a fix; exits 3 on drift |
+| `verify` | compare the models (`App.Tables`, or `App.Manifest`'s tables) with the database through `keel.Verify`: missing tables and columns (tenant columns included), primary keys, nullability, generated columns, types and declared sqltypes, defaults, enum labels, constraint names, join tables, relation keys and foreign keys, each with a fix; exits 3 on drift, 1 when the manifest cannot be read (an older version names `keel gen -manifest`) |
 | `plans -shapes file [-seq-scan-rows n] [-max-cost c] [-sort-limit]` | the plan guard: `EXPLAIN (GENERIC_PLAN, VERBOSE, FORMAT JSON)` (PostgreSQL 16) of every statement shape in the file `keel.RecordShapesFile` wrote (`-` reads stdin), on one connection of its own outside transactions; flags sequential scans of relations whose `reltuples` exceed `-seq-scan-rows` (default 10000, `-1` flags every one), plans whose total cost exceeds `-max-cost` (default 0, no limit) and, with `-sort-limit`, a `Sort` under a `Limit` over a relation above the same `-seq-scan-rows` threshold; a shape EXPLAIN cannot plan is listed with its error and does not fail the run; exits 3 on any finding. Present whenever the App has a `Config` |
 | `version` | the binary's name and version |
 | `help [command]` | help for a command |

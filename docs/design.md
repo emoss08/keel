@@ -1006,7 +1006,11 @@ the table, column and field and carries a fix; drifts come per table in the orde
 rules are the decoding rules: a kind holds the types pgx scans it from (`int16` only `smallint`,
 `int64` any integer, `string` text types, enums, `uuid` and `json`), a field holds NULL when it is
 nullable, nullzero, jsonb, `[]byte`, an array or a custom type, and a join table carries
-`Table.JoinTableOf`'s columns. `keelcli`'s `verify` runs it for `App.Tables`.
+`Table.JoinTableOf`'s columns. Two more statements read the constraint names the models declare
+and the foreign keys of the tables a relation's keys live in; a foreign key on a relation's key
+columns (give or take the tenant columns) must refer where the relation does, but none is
+required. `keelcli`'s `verify` runs it for `App.Tables`, or for `App.Manifest`'s tables through
+`schema.Manifest.SchemaTables`, which is how the prebuilt `keel` verifies a project's databases.
 
 `keel.VerifyFuncs(ctx, db, decls...)` checks declared functions the same way: one statement over
 `pg_proc` (plain functions only, `pg_function_is_visible` for an unqualified name), then in Go an

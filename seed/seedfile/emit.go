@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/emoss08/keel"
@@ -32,35 +33,46 @@ func (em *emitter) validate(payload []byte) error {
 	return contractError(em.schema.Validate(v))
 }
 
-// event is one outbox row.
+// event is one outbox row; Tenant holds its tenant column values (nil for a row of a table
+// without them).
 type event struct {
 	ID      string
 	Type    string
 	Payload []byte
+	Tenant  []string
 }
 
 // emitRow adds the per-row events of b's table for a row (written at at) the run inserted or
-// updated; row is the written row's columns.
-func (w *writer) emitRow(b *block, at pos, action string, row map[string]json.RawMessage, label string) error {
+// updated; row is the written row's columns and tenant its tenant column values.
+func (w *writer) emitRow(b *block, at pos, action string, row map[string]json.RawMessage, tenant []string,
+	label string) error {
 	for _, em := range w.set.fx.rows[b.table] {
 		if (action == seed.ActionInsert && !em.onInsert) || (action == seed.ActionUpdate && !em.onUpdate) {
 			continue
 		}
-		if err := w.emit(em, row); err != nil {
+		if err := w.emit(em, row, tenant); err != nil {
 			return fmt.Errorf("seedfile: %s: %s: event %s does not match its contract: %w", at, label, em.typ, err)
 		}
 	}
 	return nil
 }
 
-// emit adds one event of em, its payload filled from vals.
-func (w *writer) emit(em *emitter, vals map[string]json.RawMessage) error {
+// emit adds one event of em, its payload filled from vals (a written row's columns, nil for an
+// event per tenant) and tenant (its tenant column values).
+func (w *writer) emit(em *emitter, vals map[string]json.RawMessage, tenant []string) error {
 	id := keel.NewULID(w.set.fx.outbox.IDPrefix)
-	p := em.payload.build(vals, id, em.typ, w.ev.now.Unix())
+	var tvals map[string]json.RawMessage
+	if tenant != nil {
+		tvals = make(map[string]json.RawMessage, len(tenant))
+		for j, c := range w.set.cfg.Tenants.Columns {
+			tvals[c] = appendString(nil, tenant[j])
+		}
+	}
+	p := em.payload.build(vals, tvals, id, em.typ, w.ev.now.Unix())
 	if err := em.validate(p); err != nil {
 		return err
 	}
-	w.events = append(w.events, event{ID: id, Type: em.typ, Payload: p})
+	w.events = append(w.events, event{ID: id, Type: em.typ, Payload: p, Tenant: tenant})
 	return nil
 }
 
@@ -84,11 +96,7 @@ func (w *writer) emitTenants() error {
 		}
 		for _, key := range slices.Sorted(maps.Keys(w.touched[i])) {
 			tenant := w.touched[i][key]
-			vals := make(map[string]json.RawMessage, len(tenant))
-			for j, c := range w.set.cfg.Tenants.Columns {
-				vals[c] = appendString(nil, tenant[j])
-			}
-			if err := w.emit(te.emit, vals); err != nil {
+			if err := w.emit(te.emit, nil, tenant); err != nil {
 				return fmt.Errorf("seedfile: %s: tenant %s: event %s does not match its contract: %w", te.emit.at,
 					strings.Join(tenant, "/"), te.emit.typ, err)
 			}
@@ -103,10 +111,7 @@ func (w *writer) writeEvents(ctx context.Context, at pos) error {
 	if len(w.events) == 0 {
 		return nil
 	}
-	ob := w.set.fx.outbox
-	q := "INSERT INTO " + schema.Quote(ob.Table) + " (" + schema.Quote(cmp.Or(ob.IDColumn, "id")) + ", " +
-		schema.Quote(ob.TypeColumn) + ", " + schema.Quote(ob.PayloadColumn) +
-		") SELECT e.id, e.type, e.payload FROM jsonb_to_recordset($1::jsonb) AS e(id text, type text, payload jsonb)"
+	q := w.outboxInsert()
 	for chunk := range slices.Chunk(w.events, outboxChunk) {
 		b := []byte{'['}
 		for i, e := range chunk {
@@ -115,14 +120,43 @@ func (w *writer) writeEvents(ctx context.Context, at pos) error {
 			}
 			b = appendString(append(b, `{"id":`...), e.ID)
 			b = appendString(append(b, `,"type":`...), e.Type)
-			b = append(append(append(b, `,"payload":`...), e.Payload...), '}')
+			b = append(append(b, `,"payload":`...), e.Payload...)
+			if w.outboxTenant {
+				b = append(b, `,"tenant":[`...)
+				for j, v := range e.Tenant {
+					if j > 0 {
+						b = append(b, ',')
+					}
+					b = appendString(b, v)
+				}
+				b = append(b, ']')
+			}
+			b = append(b, '}')
 		}
 		if _, err := keel.Exec(ctx, w.db, q, string(append(b, ']'))); err != nil {
-			return fmt.Errorf("seedfile: %s: write events to %s: %w", at, ob.Table, err)
+			return fmt.Errorf("seedfile: %s: write events to %s: %w", at, w.set.fx.outbox.Table, err)
 		}
 	}
 	w.events = w.events[:0]
 	return nil
+}
+
+// outboxInsert returns the statement that writes the events in $1 (a JSON array of objects with
+// id, type, payload and, when the outbox is scoped by tenant, the tenant's column values) to the
+// outbox.
+func (w *writer) outboxInsert() string {
+	ob := w.set.fx.outbox
+	cols := []string{schema.Quote(cmp.Or(ob.IDColumn, "id")), schema.Quote(ob.TypeColumn), schema.Quote(ob.PayloadColumn)}
+	vals := []string{"e.id", "e.type", "e.payload"}
+	if w.outboxTenant {
+		for i, c := range w.set.cfg.Tenants.Columns {
+			cols = append(cols, schema.Quote(c))
+			vals = append(vals, "e.tenant["+strconv.Itoa(i+1)+"]")
+		}
+	}
+	return "INSERT INTO " + schema.Quote(ob.Table) + " (" + strings.Join(cols, ", ") + ") SELECT " +
+		strings.Join(vals, ", ") + " FROM jsonb_to_recordset($1::jsonb) AS e(id text, type text, payload jsonb, " +
+		"tenant text[])"
 }
 
 // runPerTenant runs each per-tenant statement once for every tenant the run changed in its

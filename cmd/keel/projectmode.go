@@ -53,8 +53,9 @@ func projectFile(inv invocation) (string, error) {
 
 // runProject runs the command line against the project file at path: against the database -db
 // names (or the only one), or with -all against each in file order, stopping at the first that
-// fails. keel check without -db checks every database, each headed, a database that does not
-// resolve included, and fails after the last.
+// fails or finds problems; verify -all passes over a database without a schema manifest. keel
+// check without -db checks every database, each headed, a database that does not resolve
+// included, and fails after the last.
 func runProject(ctx context.Context, path string, inv invocation, stdin io.Reader, stdout, stderr io.Writer) (code int) {
 	p, err := project.Load(path)
 	if err != nil {
@@ -94,6 +95,17 @@ func runProject(ctx context.Context, path string, inv invocation, stdin io.Reade
 		if inv.all && a.Seeds == nil && (inv.command == "seed status" || inv.command == "seed plan") {
 			if !inv.json {
 				fmt.Fprintf(stdout, "%s has no seeds to run.\n", name)
+			}
+			continue
+		}
+		if inv.command == "verify" && a.Manifest == "" {
+			if !inv.all {
+				fmt.Fprintf(stderr, "keel: %s has no schema manifest to verify: set its schema in %s and run keel gen -manifest\n",
+					name, p.Path)
+				return keelcli.ExitUsage
+			}
+			if !inv.json {
+				fmt.Fprintf(stdout, "%s has no schema manifest to verify.\n", name)
 			}
 			continue
 		}
@@ -157,7 +169,8 @@ func header(w io.Writer, name string, i int, asJSON bool) error {
 
 // databaseApp builds the keelcli.App for one database. The project's own commands (check, logins,
 // seed check, seed inventory) run on an App without seeds, so a seed file that does not load is
-// what they report rather than a reason they cannot run. Under keel check, the last database of
+// what they report rather than a reason they cannot run, and verify, which compares the schema
+// manifest with the database, on one without seeds too. Under keel check, the last database of
 // the run also checks the project's seed inventory.
 func databaseApp(p *project.Project, name string, inv invocation, rev string, last bool) (keelcli.App, error) {
 	db, err := p.Database(name)
@@ -165,9 +178,15 @@ func databaseApp(p *project.Project, name string, inv invocation, rev string, la
 		return keelcli.App{}, err
 	}
 	var a keelcli.App
-	if slices.Contains(projectCommands, inv.command) {
+	switch {
+	case slices.Contains(projectCommands, inv.command):
 		a = keelcli.App{Name: "keel", Config: db.Config}
-	} else if a, err = project.App(p, db); err != nil {
+	case inv.command == "verify":
+		a, err = project.MigrationsApp(p, db)
+	default:
+		a, err = project.App(p, db)
+	}
+	if err != nil {
 		return keelcli.App{}, err
 	}
 	a.Description = fmt.Sprintf("%s Databases come from %s; this is %s.", description, p.Path, name)

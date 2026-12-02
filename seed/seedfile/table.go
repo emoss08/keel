@@ -54,6 +54,9 @@ func tablesOf(m *schema.Manifest) map[string]*table {
 // isTenant reports whether col is one of the table's tenant columns.
 func (t *table) isTenant(col string) bool { return slices.Contains(t.m.Tenant, col) }
 
+// has reports whether the manifest records column col of t.
+func (t *table) has(col string) bool { return t.columns[col] != nil }
+
 // filled reports whether keel fills col when a seed leaves it out: the auto ID, the timestamps
 // and the version.
 func (t *table) filled(col string) bool {

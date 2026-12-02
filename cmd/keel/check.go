@@ -12,7 +12,8 @@ import (
 
 // checkCommand is keel check: every check of db that needs no database, for CI. It lints every
 // migration, checks the schema stamp when the database has one, and loads the seed and fixture
-// files, and with -catalog checks them against the database's catalog, the only part that reads
+// files; with -catalog it also verifies the schema manifest against the database when the database
+// has one (keel verify) and checks the seed files against its catalog, the only parts that read
 // its URL. withInventory also checks the project's seed inventory, once per run. Every check runs
 // and reports; the command fails when any of them did.
 func checkCommand(p *project.Project, db *project.Database, withInventory bool) keelcli.Command {
@@ -20,10 +21,11 @@ func checkCommand(p *project.Project, db *project.Database, withInventory bool) 
 		Name:  "check",
 		Usage: "[-catalog]",
 		Summary: "run every offline check of the project's databases: migrate lint -all, migrate stamp -check, " +
-			"seed check and seed inventory -check",
+			"seed check and seed inventory -check; -catalog adds verify",
 		Run: func(ctx context.Context, env *keelcli.Env, args []string) error {
 			fs := env.FlagSet("check")
-			catalog := fs.Bool("catalog", false, "also check the seed files against the database's catalog, which reads its URL")
+			catalog := fs.Bool("catalog", false,
+				"also verify the schema manifest and check the seed files against the database's catalog, which reads its URL")
 			if err := env.Parse(fs, args); err != nil {
 				return err
 			}
@@ -37,6 +39,9 @@ func checkCommand(p *project.Project, db *project.Database, withInventory bool) 
 				r.code("migrate lint", env.Run(ctx, a, "migrate", "lint", "-all"))
 				if db.Stamp != "" {
 					r.code("migrate stamp", env.Run(ctx, a, "migrate", "stamp", "-check"))
+				}
+				if *catalog && db.Schema != "" {
+					r.code("verify", env.Run(ctx, a, "verify"))
 				}
 			}
 			mode := catalogNever

@@ -33,6 +33,14 @@ const (
 	DriftRelationKey DriftKind = "relation_key"
 	// DriftConstraint is a constraint a model's Constraints method names that the table lacks.
 	DriftConstraint DriftKind = "constraint"
+	// DriftDefault is a field tagged default whose column has no default to insert.
+	DriftDefault DriftKind = "default"
+	// DriftEnum is a field of an enum Go type whose column's enum type has other labels than the
+	// type's constants.
+	DriftEnum DriftKind = "enum"
+	// DriftForeignKey is a relation whose key columns carry a foreign key to another table or
+	// other columns than the relation joins.
+	DriftForeignKey DriftKind = "foreign_key"
 	// DriftMissingFunction is a declared database function (DeclareFunc0 … DeclareFunc3) that does
 	// not exist, or exists only as a procedure, aggregate or window function.
 	DriftMissingFunction DriftKind = "missing_function"
@@ -80,15 +88,20 @@ func (d Drift) String() string {
 	return b.String()
 }
 
-// Verify compares the metadata of tables (keeltables.All(), say) with the live catalog and returns
-// every difference that would make keel's statements fail or decode wrongly: missing tables, views
-// and columns, primary keys that differ from the models' pk columns, nullable columns read into
-// fields that cannot hold NULL, generated columns on fields keel writes, jsonb fields on columns
-// that are not json, Go kinds that cannot hold the column's type, many-to-many join tables without
-// their key or shared tenant columns, and relation keys that do not exist. Drifts come in the order
-// of tables, then columns; none means the models and the database agree.
+// Verify compares the metadata of tables (keeltables.All(), or a schema manifest's
+// SchemaTables) with the live catalog and returns every difference that would make keel's
+// statements fail or decode wrongly: missing tables, views and columns (tenant columns included),
+// primary keys that differ from the models' pk columns, nullable columns read into fields that
+// cannot hold NULL, generated columns on fields keel writes, jsonb fields on columns that are not
+// json, Go kinds that cannot hold the column's type, declared sqltypes the column does not have,
+// fields tagged default on columns without a default, enum types whose labels differ from the Go
+// type's constants, constraints the models name that do not exist, many-to-many join tables without
+// their key or shared tenant columns, relation keys that do not exist, and foreign keys on a
+// relation's key columns that refer elsewhere than the relation. A relation needs no foreign key:
+// only one that exists and disagrees is a drift. Drifts come in the order of tables, then columns;
+// none means the models and the database agree.
 //
-// Verify reads the catalog in one statement on a pool connection of its own, outside any
+// Verify reads the catalog in a few statements on a pool connection of its own, outside any
 // transaction and scope, resolving names through the connection's search_path as keel's statements
 // do. Views and materialized views are checked for their columns and types only: Postgres records
 // neither a primary key nor nullability for them. A noselect column is not checked for NULL, since
@@ -118,6 +131,9 @@ func Verify(ctx context.Context, db *DB, tables []*schema.Table) ([]Drift, error
 		return nil, err
 	}
 	if err := v.loadConstraints(ctx, db); err != nil {
+		return nil, err
+	}
+	if err := v.loadForeignKeys(ctx, db); err != nil {
 		return nil, err
 	}
 	v.found = make([][]Drift, len(v.tables))
@@ -152,27 +168,34 @@ type verifier struct {
 	missing map[[2]string]bool
 	// constraints holds the constraint and index names of each table that declares constraints.
 	constraints map[string]map[string]bool
+	// fks holds the foreign keys of each table, and fkSeen the relation keys checked against them.
+	fks    map[string][]catalogFK
+	fkSeen map[string]bool
 }
 
 // catalogRel is a table or view as the catalog describes it.
 type catalogRel struct {
+	oid  int64
 	kind string
 	cols map[string]*catalogCol
 	pk   []string
 }
 
 // catalogCol is a column as the catalog describes it: its type (domains resolved to their base
-// type), whether it may hold NULL, and whether Postgres computes it.
+// type), whether it may hold NULL, whether Postgres computes it or has a default for it, and the
+// labels of its enum type (or its array's element enum type).
 type catalogCol struct {
-	declared  string
-	typ       string
-	category  string
-	enum      bool
-	elem      string
-	elemEnum  bool
-	nullable  bool
-	generated bool
-	identity  bool
+	declared   string
+	typ        string
+	category   string
+	enum       bool
+	elem       string
+	elemEnum   bool
+	nullable   bool
+	generated  bool
+	identity   bool
+	hasDefault bool
+	labels     []string
 }
 
 // want records a quoted table name to read from the catalog.
@@ -183,13 +206,19 @@ func (v *verifier) want(quoted string) {
 }
 
 // verifyCatalogSQL reads, for each quoted name, the relation it resolves to, its columns (domains
-// resolved to their base types, array element types) and its primary key.
-const verifyCatalogSQL = `SELECT n.name, coalesce(c.relkind::text, ''), coalesce(a.attname::text, ''),
+// resolved to their base types, array element types, enum labels, whether a default fills them)
+// and its primary key.
+const verifyCatalogSQL = `SELECT n.name, coalesce(c.oid::int8, 0), coalesce(c.relkind::text, ''),
+       coalesce(a.attname::text, ''),
        coalesce(bt.typname::text, ''), coalesce(bt.typcategory::text, ''), coalesce(bt.typtype::text, ''),
        coalesce(et.typname::text, ''), coalesce(et.typtype::text, ''),
        coalesce(NOT a.attnotnull AND NOT ty.typnotnull, false),
        coalesce(a.attgenerated::text, '') <> '', coalesce(a.attidentity::text, '') = 'a',
-       coalesce(a.attnum = ANY(i.indkey::int2[]), false), coalesce(format_type(a.atttypid, NULL), '')
+       coalesce(a.atthasdef OR a.attidentity <> '' OR ty.typdefaultbin IS NOT NULL, false),
+       coalesce(a.attnum = ANY(i.indkey::int2[]), false), coalesce(format_type(a.atttypid, NULL), ''),
+       coalesce((SELECT array_agg(e.enumlabel::text ORDER BY e.enumsortorder) FROM pg_enum e
+                  WHERE e.enumtypid = CASE WHEN bt.typtype = 'e' THEN bt.oid WHEN et.typtype = 'e' THEN et.oid END),
+                '{}')
   FROM unnest($1::text[]) WITH ORDINALITY AS n(name, ord)
   LEFT JOIN pg_class c ON c.oid = to_regclass(n.name)
   LEFT JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
@@ -208,10 +237,11 @@ func (v *verifier) load(ctx context.Context, db *DB) error {
 	defer rows.Close()
 	for rows.Next() {
 		var name, kind, col, typtype, elemType string
+		var oid int64
 		var cc catalogCol
 		var pk bool
-		if err := rows.Scan(&name, &kind, &col, &cc.typ, &cc.category, &typtype, &cc.elem, &elemType,
-			&cc.nullable, &cc.generated, &cc.identity, &pk, &cc.declared); err != nil {
+		if err := rows.Scan(&name, &oid, &kind, &col, &cc.typ, &cc.category, &typtype, &cc.elem, &elemType,
+			&cc.nullable, &cc.generated, &cc.identity, &cc.hasDefault, &pk, &cc.declared, &cc.labels); err != nil {
 			return fmt.Errorf("keel: verify: %w", err)
 		}
 		if kind == "" {
@@ -219,7 +249,7 @@ func (v *verifier) load(ctx context.Context, db *DB) error {
 		}
 		rel := v.rels[name]
 		if rel == nil {
-			rel = &catalogRel{kind: kind, cols: map[string]*catalogCol{}}
+			rel = &catalogRel{oid: oid, kind: kind, cols: map[string]*catalogCol{}}
 			v.rels[name] = rel
 		}
 		if col == "" {
@@ -340,8 +370,12 @@ func (v *verifier) column(t *schema.Table, rel *catalogRel, c *schema.Column) {
 	field := fieldName(t, c.Field)
 	cc := rel.cols[c.Name]
 	if cc == nil {
+		detail := "the column does not exist"
+		if c.Flags.Has(schema.FlagTenant) {
+			detail = "the tenant column does not exist"
+		}
 		v.add(Drift{Kind: DriftMissingColumn, Table: t.Name, Column: c.Name, Field: field,
-			Detail: "the column does not exist",
+			Detail: detail,
 			Fix: fmt.Sprintf("add it in a migration (ALTER TABLE %s ADD COLUMN %s %s%s), or fix the column name in %s's keel tag",
 				t.Quoted, c.Quoted, sqlTypeOf(c), notNullOf(c), field)})
 		return
@@ -368,6 +402,15 @@ func (v *verifier) column(t *schema.Table, rel *catalogRel, c *schema.Column) {
 		v.add(Drift{Kind: DriftNullable, Table: t.Name, Column: c.Name, Field: field,
 			Detail: fmt.Sprintf("the column is nullable but the %s field cannot hold NULL", kindName(c)),
 			Fix:    fmt.Sprintf("%s, or read it into a pointer, a Null… type or a nullzero field (%s)", notNull, field)})
+	}
+	if c.Flags.Has(schema.FlagDefault) && !cc.hasDefault && !view(rel.kind) {
+		v.add(Drift{Kind: DriftDefault, Table: t.Name, Column: c.Name, Field: field,
+			Detail: "the field is tagged default but the column has no default",
+			Fix: fmt.Sprintf("give it one in a migration (ALTER TABLE %s ALTER COLUMN %s SET DEFAULT …), or drop the default option from %s",
+				t.Quoted, c.Quoted, field)})
+	}
+	if len(c.Enum) > 0 && (cc.enum || cc.elemEnum) {
+		v.enumLabels(t, c, cc, field)
 	}
 	if (cc.generated || cc.identity) && !c.Flags.Has(schema.FlagReadOnly) {
 		what := "a generated column"
@@ -425,8 +468,13 @@ func (v *verifier) relation(t *schema.Table, rel *schema.Relation) {
 	} else {
 		v.keys(rel.Target, rel.Remote, field)
 	}
-	if rel.Kind == schema.ManyToMany {
+	switch rel.Kind {
+	case schema.ManyToMany:
 		v.joinTable(t, rel, field)
+	case schema.BelongsTo:
+		v.foreignKey(t, rel.Local, rel.Target, rel.Remote, field)
+	case schema.HasOne, schema.HasMany:
+		v.foreignKey(rel.Target, rel.Remote, t, rel.Local, field)
 	}
 }
 
@@ -489,6 +537,40 @@ func (v *verifier) joinTable(t *schema.Table, rel *schema.Relation, field string
 				Fix: fmt.Sprintf("change the column to %s", want)})
 		}
 	}
+}
+
+// enumLabels compares the values of c's enum Go type with the labels of its column's enum type.
+func (v *verifier) enumLabels(t *schema.Table, c *schema.Column, cc *catalogCol, field string) {
+	var missing, extra []string
+	for _, e := range c.Enum {
+		if !slices.Contains(cc.labels, e.Value) {
+			missing = append(missing, e.Value)
+		}
+	}
+	for _, l := range cc.labels {
+		if !slices.ContainsFunc(c.Enum, func(e schema.EnumValue) bool { return e.Value == l }) {
+			extra = append(extra, l)
+		}
+	}
+	if len(missing) == 0 && len(extra) == 0 {
+		return
+	}
+	typ := cc.typ
+	if cc.elemEnum {
+		typ = cc.elem
+	}
+	var detail, fix []string
+	if len(missing) > 0 {
+		detail = append(detail, fmt.Sprintf("the enum type %s lacks %s", typ, strings.Join(missing, ", ")))
+		fix = append(fix, fmt.Sprintf("add them in a migration (ALTER TYPE %s ADD VALUE '%s')", typ, missing[0]))
+	}
+	if len(extra) > 0 {
+		detail = append(detail, fmt.Sprintf("it has labels %s's type does not declare: %s", field,
+			strings.Join(extra, ", ")))
+		fix = append(fix, "declare them as constants of the field's type")
+	}
+	v.add(Drift{Kind: DriftEnum, Table: t.Name, Column: c.Name, Field: field,
+		Detail: strings.Join(detail, "; "), Fix: strings.Join(fix, ", and ")})
 }
 
 // holdsNull reports whether c's field can hold NULL: a pointer, a Null… scanner, a nullzero field,

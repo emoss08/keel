@@ -63,7 +63,7 @@ func builtins(s *session) []builtin {
 	if s.hasFacts() {
 		out = append(out, builtin{"doctor", "", "check the database, its settings and what holds locks", setupDoctor})
 	}
-	if s.app.Tables != nil {
+	if s.app.Tables != nil || s.app.Manifest != "" {
 		out = append(out, builtin{"verify", "", "compare the models with the database's tables", setupVerify})
 	}
 	if s.app.Config != nil {

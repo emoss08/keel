@@ -8,7 +8,7 @@ import (
 )
 
 // allCommands are the commands -all runs against every database of the project.
-var allCommands = []string{"up", "migrate status", "seed status", "seed plan", "seed check"}
+var allCommands = []string{"up", "migrate status", "seed status", "seed plan", "seed check", "verify"}
 
 // groups are the commands whose second word names a subcommand.
 var groups = []string{"migrate", "seed", "template", "skill", "analytics"}

@@ -108,10 +108,8 @@ func (l *loader) checkTenantTables(at pos, what string, e Effect) {
 	}
 	for _, t := range e.Tables {
 		if info := l.tables[t]; info != nil {
-			for _, c := range l.cfg.Tenants.Columns {
-				if !info.isTenant(c) {
-					l.ps.add(at, "%s: %s has no tenant column %s", what, t, c)
-				}
+			if _, missing := tenantSource(l.cfg.Tenants, t, info.has); missing != "" {
+				l.ps.add(at, "%s: %s has no tenant column %s", what, t, missing)
 			}
 		}
 	}
@@ -235,7 +233,11 @@ func (l *loader) checkSample(em *emitter, tbl string, info *table) {
 	for _, c := range info.m.Columns {
 		row[c.Name] = sampleValue(info, c.Name, c.Type)
 	}
-	if err := em.validate(em.payload.build(row, "evt_sample", em.typ, 0)); err != nil {
+	tenant := map[string]json.RawMessage{}
+	for _, c := range l.cfg.Tenants.Columns {
+		tenant[c] = row[tenantColumn(l.cfg.Tenants, tbl, c)]
+	}
+	if err := em.validate(em.payload.build(row, tenant, "evt_sample", em.typ, 0)); err != nil {
 		l.ps.add(em.at, "a %s row's payload does not match the contract: %v", tbl, err)
 	}
 }
