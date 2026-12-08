@@ -1,0 +1,30 @@
+goos: linux
+goarch: amd64
+pkg: github.com/emoss08/keel/bench
+cpu: 12th Gen Intel(R) Core(TM) i7-1270P
+BenchmarkNestedWrite/inline-14         	     219	  10332972 ns/op	    4548 B/op	      83 allocs/op
+BenchmarkNestedWrite/inline-14         	     168	   7489072 ns/op	    4531 B/op	      86 allocs/op
+BenchmarkNestedWrite/inline-14         	     360	   4319922 ns/op	    4431 B/op	      87 allocs/op
+BenchmarkNestedWrite/inline-14         	     276	   3886580 ns/op	    4433 B/op	      87 allocs/op
+BenchmarkNestedWrite/inline-14         	     543	   3017944 ns/op	    4472 B/op	      87 allocs/op
+BenchmarkNestedWrite/inline-14         	     397	   3118510 ns/op	    4424 B/op	      87 allocs/op
+BenchmarkNestedWrite/inline-14         	     558	   2730917 ns/op	    4426 B/op	      87 allocs/op
+BenchmarkNestedWrite/inline-14         	     352	   2942451 ns/op	    4437 B/op	      87 allocs/op
+BenchmarkNestedWrite/joined-14         	     387	   2878465 ns/op	    4729 B/op	      93 allocs/op
+BenchmarkNestedWrite/joined-14         	     632	   2953467 ns/op	    4681 B/op	      93 allocs/op
+BenchmarkNestedWrite/joined-14         	     289	   4284404 ns/op	    4689 B/op	      93 allocs/op
+BenchmarkNestedWrite/joined-14         	     196	   5365886 ns/op	    4680 B/op	      93 allocs/op
+BenchmarkNestedWrite/joined-14         	     207	   5376991 ns/op	    4708 B/op	      93 allocs/op
+BenchmarkNestedWrite/joined-14         	     228	   5667467 ns/op	    4779 B/op	      93 allocs/op
+BenchmarkNestedWrite/joined-14         	     246	   4462164 ns/op	    4701 B/op	      93 allocs/op
+BenchmarkNestedWrite/joined-14         	     358	   4144435 ns/op	    4677 B/op	      93 allocs/op
+BenchmarkNestedWrite/savepoint-14      	     100	  10998378 ns/op	    5207 B/op	      99 allocs/op
+BenchmarkNestedWrite/savepoint-14      	     100	  14135841 ns/op	    5225 B/op	      99 allocs/op
+BenchmarkNestedWrite/savepoint-14      	     100	  14095400 ns/op	    5284 B/op	      99 allocs/op
+BenchmarkNestedWrite/savepoint-14      	     100	  16315998 ns/op	    5297 B/op	      99 allocs/op
+BenchmarkNestedWrite/savepoint-14      	     144	   9193880 ns/op	    5254 B/op	      99 allocs/op
+BenchmarkNestedWrite/savepoint-14      	     194	   6845827 ns/op	    5061 B/op	      99 allocs/op
+BenchmarkNestedWrite/savepoint-14      	     175	   7765424 ns/op	    5091 B/op	      99 allocs/op
+BenchmarkNestedWrite/savepoint-14      	     412	   4558815 ns/op	    5103 B/op	      99 allocs/op
+PASS
+ok  	github.com/emoss08/keel/bench	36.874s

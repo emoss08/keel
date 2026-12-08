@@ -690,7 +690,14 @@ v, err := keel.ReadValue(ctx, db, func(ctx context.Context) (T, error) { ... })
   (`beginSQL`). `txState.level()` is the effective level and `snapshot()` reports `REPEATABLE READ`
   or above; a `JoinTx` transaction reports zero.
 - `keel.Savepoint` runs a function inside a savepoint; an error rolls back to it and drops the
-  `Committed` hooks and `AfterCommit` callbacks queued inside it. `keel.LockKey` and
+  `Committed` hooks and `AfterCommit` callbacks queued inside it. A joined `Read` or `Write` does
+  the same (`txState.nest`), so a function's work is atomic whether its call began the transaction
+  or joined it. The savepoint is lazy: `SAVEPOINT` is queued in `txState.pending` and sent at the
+  front of the next round trip (after `BEGIN`, in `runner.send` or `txState.begin`), a nested call
+  that sent nothing pops it, one that succeeded queues its `RELEASE` the same way (dropped at
+  `COMMIT`, which releases everything), and only a failure after a statement was sent costs a round
+  trip, the `ROLLBACK TO SAVEPOINT`. `txState.flushes` counts the round trips that carried pending
+  statements, which is how a nested call knows whether its savepoint reached the server. `keel.LockKey` and
   `keel.TryLockKey` take transaction-scoped advisory locks on string keys.
 - Raw SQL joins the transaction on the context like any terminal: `Exec` (rows affected),
   `ExecBatch` (several statements in one round trip), `QueryRows` (a callback per row),
