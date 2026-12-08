@@ -9,6 +9,36 @@ cd bench && go test -run xxx -bench . -benchmem -count 6 > new.txt
 go run golang.org/x/perf/cmd/benchstat@latest -col /impl new.txt
 ```
 
+## 2026-12-08: a savepoint for every nested Read and Write
+
+A joined `Read` or `Write` now runs in a savepoint, so its error rolls back only its own work and
+leaves the outer transaction usable. `BenchmarkNestedWrite` is a `Write` that saves a row and then
+saves another through a nested call: `inline` runs the second save on the outer transaction's
+context directly (the old joined `Write`), `joined` through a nested `Write`, `savepoint` through
+`keel.Savepoint`. 8 runs each against the same Postgres 18 in Docker, on RAM with `fsync` off, on
+the 12th Gen i7 laptop under WSL. Raw output:
+[before](../bench/results/2026-12-08-nested-write-before.txt) (v0.14.0) and
+[after](../bench/results/2026-12-08-nested-write-after.txt).
+
+| | round trips | allocs/op before | allocs/op after | B/op before | B/op after |
+|---|---|---|---|---|---|
+| inline | 3 (`BEGIN` with the first save, the second save, `COMMIT`) | 87 | 87 | 4.33 Ki | 4.35 Ki |
+| joined | 3 before, 3 after | 93 | 123 | 4.59 Ki | 5.60 Ki |
+| savepoint | 5 before, 3 after | 99 | 122 | 5.09 Ki | 5.52 Ki |
+
+- **Round trips decide.** A nested call that succeeds sends its `SAVEPOINT` with its first
+  statement and its `RELEASE` with the transaction's next statement (or not at all: `COMMIT`
+  releases it), so it adds no round trip. `keel.Savepoint` used to send both on their own, two
+  round trips; it now runs the same way. `TestASucceedingJoinedWriteCostsNoRoundTrip` holds this:
+  three nested levels around two statements take the two round trips of the statements alone, and
+  a nested call that fails after a statement adds exactly one (`ROLLBACK TO SAVEPOINT`).
+- **What a nested call costs on the client:** about 30 allocations and 1 KiB, the pipeline the
+  first statement now takes instead of pgx's single-statement path, plus the savepoint texts.
+- **Wall time** on this machine moved by up to 50% between runs of the same code (a laptop
+  shared with other work: `inline`, unchanged, measured 3.50 ms before and 1.90 ms after), so the
+  medians are not a comparison; the round-trip count is. At 1 ms per round trip, as in the latency table below, a successful nested `Write`
+  costs nothing and a `Savepoint` saves 2 ms.
+
 ## 2026-10-26: keel against other Go libraries
 
 The suite now runs every operation through **GORM, ent, sqlc, Bob, Jet and sqlx** as well as Bun

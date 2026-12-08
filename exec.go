@@ -240,7 +240,8 @@ func (r *runner) exchange(ctx context.Context, stmts []*stmt, last bool) (int, e
 	if err != nil {
 		return 0, err
 	}
-	if len(stmts) == 1 && guard == 0 && (r.tx == nil || r.tx.begun) && !(r.own && last) && !custom {
+	if len(stmts) == 1 && guard == 0 && (r.tx == nil || r.tx.begun && len(r.tx.pending) == 0) &&
+		!(r.own && last) && !custom {
 		return 1, r.direct(ctx, conn, stmts[0])
 	}
 	events, qctx := r.db.startEvents(ctx, r.replica(), r.explicit(), stmts)
@@ -304,7 +305,8 @@ func (r *runner) toPrimary(ctx context.Context) {
 }
 
 // send sends stmts on conn in one round trip: BEGIN, the transaction options and the OnBegin
-// statements when the transaction begins, the guard when guard is set, the statements with their
+// statements when the transaction begins, the savepoint statements nested transactions have not
+// sent, the guard when guard is set, the statements with their
 // plan-mode switches, and COMMIT when the runner's implicit transaction ends with this batch.
 func (r *runner) send(ctx context.Context, conn pgConn, stmts []*stmt, last, custom bool,
 	guard Position,
@@ -318,6 +320,9 @@ func (r *runner) send(ctx context.Context, conn pgConn, stmts []*stmt, last, cus
 		if pre, err = r.tx.queueBegin(ctx, b); err != nil {
 			return err
 		}
+	}
+	if r.tx != nil {
+		pre += r.tx.queuePending(b)
 	}
 	if guard > 0 {
 		b.Queue(replicaGuardSQL, int64(guard))

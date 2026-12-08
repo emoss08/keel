@@ -30,6 +30,13 @@ type txState struct {
 
 	savepoints int
 
+	// pending holds the savepoint statements of nested transactions (SAVEPOINT, RELEASE
+	// SAVEPOINT) not sent yet. They ride at the front of the transaction's next round trip, after
+	// BEGIN, so a nested transaction that sends nothing costs nothing and one that succeeds costs
+	// no round trip of its own. flushes counts the round trips that carried them.
+	pending []string
+	flushes int
+
 	afterCommit []func(context.Context)
 
 	// hold is the tenant slot the transaction holds (hold.owned) or runs under, an enclosing
@@ -174,7 +181,9 @@ func Detached() TxOption { return txOptionFunc(func(o *txOptions) { o.detached =
 // Read runs fn in a read-only transaction, on the primary unless ReplicaTx is given, at the
 // isolation level an option gives, else Config.ReadIsolation. A Read or Write already on the
 // context is joined, unless Detached is given; joining it under another scope than the one it
-// began with returns ErrScopeMismatch.
+// began with returns ErrScopeMismatch. A joined Read runs fn inside a savepoint of the transaction,
+// as Savepoint does: a statement fn sends that fails is rolled back to it, so the transaction stays
+// usable after fn's error.
 //
 // When fn returns, keel sends COMMIT (ROLLBACK when fn failed) and returns without waiting for the
 // reply, which a goroutine reads before the connection goes back to the pool; a connection whose
@@ -190,6 +199,18 @@ func Read(ctx context.Context, db *DB, fn func(ctx context.Context) error, opts 
 // under another scope than the one it began with returns ErrScopeMismatch. On a context marked
 // with OnReplica, COMMIT reads the commit position in its round trip, for the context's replica
 // reads.
+//
+// fn's work is atomic whether the Write begins a transaction or joins one. A joined Write runs fn
+// inside a savepoint of the transaction, as Savepoint does: an error from fn rolls back what fn
+// wrote, drops the Committed hooks and AfterCommit callbacks it queued, and is returned, leaving
+// the outer transaction usable, so a caller that handles the error keeps none of fn's work. The
+// savepoint costs no round trip when fn succeeds (SAVEPOINT rides with fn's first statement,
+// RELEASE with the transaction's next one) and nothing when fn sends no statement; a failed fn
+// that sent a statement costs one, the ROLLBACK TO SAVEPOINT. Each savepoint under which a row is
+// written takes a subtransaction ID until the transaction ends, and Postgres keeps at most 64 of
+// them per transaction in shared memory before every snapshot taken while it runs must look them
+// up: run per-row work on the transaction's context directly, or as one bulk write, rather than
+// as hundreds of nested Writes in one transaction.
 func Write(ctx context.Context, db *DB, fn func(ctx context.Context) error, opts ...TxOption) error {
 	return db.runTx(ctx, false, fn, opts)
 }
@@ -297,13 +318,16 @@ func (db *DB) runTx(ctx context.Context, readOnly bool, fn func(context.Context)
 		if !readOnly && cur.readOnly {
 			return ErrReadOnly
 		}
-		if err := cur.checkScope(db.resolveScope(ctx)); err != nil {
+		run, err := db.txRunner(ctx, cur)
+		if err != nil {
 			return err
 		}
 		if len(o.settings) > 0 {
-			return db.withSettings(ctx, o.settings, fn)
+			return cur.nest(ctx, run, func(ctx context.Context) error {
+				return db.withSettings(ctx, o.settings, fn)
+			})
 		}
-		return fn(ctx)
+		return cur.nest(ctx, run, fn)
 	}
 	if o.replica && !readOnly {
 		return errf("ReplicaTx needs a Read")
@@ -496,10 +520,11 @@ func (tx *txState) queueBegin(ctx context.Context, b *pgx.Batch) (int, error) {
 	return n, nil
 }
 
-// begin sends BEGIN, the transaction options and the OnBegin statements in one round trip, unless
-// the transaction has begun, for a statement that cannot join a batch, such as COPY.
+// begin sends BEGIN, the transaction options and the OnBegin statements, unless the transaction has
+// begun, and the savepoint statements nested transactions have not sent, in one round trip, for a
+// statement that cannot join a batch, such as COPY.
 func (tx *txState) begin(ctx context.Context) error {
-	if tx.begun {
+	if tx.begun && len(tx.pending) == 0 {
 		return nil
 	}
 	conn, err := tx.acquire(ctx)
@@ -507,10 +532,13 @@ func (tx *txState) begin(ctx context.Context) error {
 		return err
 	}
 	b := &pgx.Batch{}
-	n, err := tx.queueBegin(ctx, b)
-	if err != nil {
-		return err
+	n := 0
+	if !tx.begun {
+		if n, err = tx.queueBegin(ctx, b); err != nil {
+			return err
+		}
 	}
+	n += tx.queuePending(b)
 	br := conn.SendBatch(ctx, b)
 	tx.begun = true
 	chargeErr := chargeBudgets(ctx, nil, 1)
@@ -666,7 +694,8 @@ func (tx *txState) runAfterCommit(ctx context.Context) {
 // Savepoint runs fn inside a savepoint of the transaction on ctx: an error from fn rolls back to
 // the savepoint, drops the Committed hooks and AfterCommit callbacks queued inside it, and is
 // returned, leaving the transaction usable. Outside a transaction it runs fn in a new Write. Under
-// another scope than the transaction's it returns ErrScopeMismatch.
+// another scope than the transaction's it returns ErrScopeMismatch. Inside a Write it is the same
+// as a joined Write, with the same costs; inside a Read it returns ErrReadOnly.
 func Savepoint(ctx context.Context, db *DB, fn func(ctx context.Context) error) error {
 	tx := txFrom(ctx, db)
 	if tx == nil {
@@ -679,20 +708,55 @@ func Savepoint(ctx context.Context, db *DB, fn func(ctx context.Context) error) 
 	if err != nil {
 		return err
 	}
+	return tx.nest(ctx, run, fn)
+}
+
+// nest runs fn inside a savepoint of tx: an error from fn rolls back to the savepoint, drops the
+// Committed hooks and AfterCommit callbacks queued inside it, and is returned, leaving the
+// transaction usable. The SAVEPOINT is sent with fn's first statement and the RELEASE with the
+// transaction's next one (COMMIT releases what is still held), so fn costs a round trip of its own
+// only when it fails after sending a statement: the ROLLBACK TO SAVEPOINT. A savepoint fn never
+// sent a statement under is never sent.
+func (tx *txState) nest(ctx context.Context, run *runner, fn func(context.Context) error) error {
 	tx.savepoints++
 	name := "keel_sp_" + strconv.Itoa(tx.savepoints)
-	if err := run.one(ctx, &stmt{sql: "SAVEPOINT " + name, op: "savepoint"}, false); err != nil {
-		return err
+	mark, flushes, queued := len(tx.pending), tx.flushes, len(tx.afterCommit)
+	tx.pending = append(tx.pending, "SAVEPOINT "+name)
+	err := fn(ctx)
+	if tx.flushes == flushes {
+		tx.pending = tx.pending[:mark]
 	}
-	queued := len(tx.afterCommit)
-	if err := fn(ctx); err != nil {
-		tx.afterCommit = tx.afterCommit[:queued]
-		if rbErr := run.one(ctx, &stmt{sql: "ROLLBACK TO SAVEPOINT " + name, op: "savepoint"}, false); rbErr != nil {
-			return errors.Join(err, rbErr)
+	if err == nil {
+		if tx.flushes != flushes {
+			tx.pending = append(tx.pending[:0], "RELEASE SAVEPOINT "+name)
 		}
+		return nil
+	}
+	tx.afterCommit = tx.afterCommit[:queued]
+	if tx.flushes == flushes {
 		return err
 	}
-	return run.one(ctx, &stmt{sql: "RELEASE SAVEPOINT " + name, op: "savepoint"}, false)
+	tx.pending = tx.pending[:0]
+	if rbErr := run.one(ctx, &stmt{sql: "ROLLBACK TO SAVEPOINT " + name, op: "savepoint"}, false); rbErr != nil {
+		return errors.Join(err, rbErr)
+	}
+	tx.pending = append(tx.pending, "RELEASE SAVEPOINT "+name)
+	return err
+}
+
+// queuePending queues the savepoint statements nested transactions have not sent yet and returns
+// how many it queued.
+func (tx *txState) queuePending(b *pgx.Batch) int {
+	n := len(tx.pending)
+	if n == 0 {
+		return 0
+	}
+	for _, sql := range tx.pending {
+		b.Queue(sql)
+	}
+	tx.pending = tx.pending[:0]
+	tx.flushes++
+	return n
 }
 
 // LockKey takes a transaction-scoped advisory lock on key, waiting for it, so work without a row to

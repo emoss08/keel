@@ -635,6 +635,50 @@ func BenchmarkSave(b *testing.B) {
 	}
 }
 
+// BenchmarkNestedWrite is a Write that saves a row and runs a nested Write that saves another, the
+// shape of a store method called from a command's transaction. "inline" runs the nested work on
+// the outer transaction directly, "joined" through a nested Write and "savepoint" through
+// keel.Savepoint.
+func BenchmarkNestedWrite(b *testing.B) {
+	e := setup(b)
+	outer := &fleet.Customer{Name: "save", Code: rid()}
+	inner := &fleet.Customer{Name: "save", Code: rid()}
+	c := fleetdb.Customers
+	for _, row := range []*fleet.Customer{outer, inner} {
+		if err := c.Create(e.ctx, e.keel, row); err != nil {
+			b.Fatal(err)
+		}
+	}
+	saveInner := func(ctx context.Context) error {
+		inner.Name = rid()
+		return c.Save(ctx, e.keel, inner)
+	}
+	for _, nest := range []struct {
+		name string
+		run  func(ctx context.Context) error
+	}{
+		{"inline", saveInner},
+		{"joined", func(ctx context.Context) error { return keel.Write(ctx, e.keel, saveInner) }},
+		{"savepoint", func(ctx context.Context) error { return keel.Savepoint(ctx, e.keel, saveInner) }},
+	} {
+		b.Run(nest.name, func(b *testing.B) {
+			resetWrites(b, e)
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := keel.Write(e.ctx, e.keel, func(ctx context.Context) error {
+					outer.Name = rid()
+					if err := c.Save(ctx, e.keel, outer); err != nil {
+						return err
+					}
+					return nest.run(ctx)
+				}); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 // --- a keyset page of 50 after a cursor, with the total count ---
 
 func BenchmarkPage(b *testing.B) {

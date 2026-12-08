@@ -29,7 +29,13 @@ id, err := keel.WriteValue(ctx, db, func(ctx context.Context) (ids.ID, error) { 
 - It holds one connection: use its context from one goroutine at a time. Don't fan out goroutines
   inside a transaction.
 - Nested `Read`/`Write` in a `Write` join it; a `Write` (or any write) inside a `Read` returns
-  `keel.ErrReadOnly`. Options of joined calls are ignored.
+  `keel.ErrReadOnly`. Options of joined calls are ignored, except `Setting`.
+- A joined `Read`/`Write` runs in a savepoint: its error rolls back only its own work (and its
+  `AfterCommit` callbacks), and the outer transaction stays usable, even after a failed statement.
+  A successful one costs no round trip (SAVEPOINT and RELEASE ride with other statements); a
+  failed one costs one. Do not nest hundreds of `Write`s in one transaction (each writing one takes
+  a subtransaction ID; past 64 Postgres slows down): write per-row work on the context directly or
+  in bulk.
 - A panic rolls back and releases the connection.
 - A transaction keeps its starting scope; work under another scope returns `keel.ErrScopeMismatch`
   (use `keel.Detached()`).

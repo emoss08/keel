@@ -3222,8 +3222,14 @@ How transactions run:
   [Read-only transactions end without waiting](#read-only-transactions-end-without-waiting).
 - A `Read` or `Write` inside a `Write` joins it; a `Read` inside a `Read` joins it; a `Write` inside
   a `Read`, and any write inside a `Read`, returns `ErrReadOnly`. Options of a joined call are
-  ignored. `keel.Detached()` starts a transaction of its own instead; see
+  ignored, except `Setting`. `keel.Detached()` starts a transaction of its own instead; see
   [Detached transactions](#detached-transactions).
+- A joined `Read` or `Write` is atomic on its own: it runs its function inside a savepoint of the
+  transaction, so an error rolls back exactly what the function did (its statements, its
+  `Committed` hooks and `AfterCommit` callbacks) and leaves the outer transaction usable, whether
+  the function returned the error itself or a statement failed. A caller that handles a joined
+  call's error, instead of returning it, keeps none of its work; see
+  [Nested transactions](#nested-transactions).
 - A transaction keeps the scope it began with: its `OnBegin` statements were made for it. A
   statement, `Read`, `Write`, `Savepoint` or `LockKey` whose context carries another scope (a system
   scope inside a tenant's transaction, another tenant) returns `ErrScopeMismatch` instead of joining
@@ -3362,11 +3368,52 @@ err := keel.Write(ctx, db, func(ctx context.Context) error {
   pool, outside the other layer's transaction.
 - Outside a transaction `Detached` changes nothing.
 
+### Nested transactions
+
+A `Read` or `Write` that joins a transaction runs its function inside a savepoint, so a store
+method that opens its own `Write` behaves the same whether it is called alone or from a command's
+transaction:
+
+```go
+err := keel.Write(ctx, db, func(ctx context.Context) error {
+    sh := &fleet.Shipment{CustomerID: customerID, ProNumber: "PRO-3001", Status: fleet.StatusNew}
+    if err := fleetdb.Shipments.Create(ctx, db, sh); err != nil {
+        return err
+    }
+    // assign opens its own keel.Write. When it returns ErrNoDriver, the moves it created are
+    // rolled back and the shipment stays, unassigned.
+    if err := assign(ctx, sh); err != nil && !errors.Is(err, ErrNoDriver) {
+        return err
+    }
+    return nil
+})
+```
+
+- The function's work is rolled back when it returns an error and kept when it returns nil; the
+  outer transaction stays usable either way, including after a failed statement (a unique
+  violation, a division by zero), which would otherwise abort it until its end.
+- `Committed` hooks and `AfterCommit` callbacks queued inside a rolled-back call are dropped; those
+  of a call that succeeded run when the outer transaction commits.
+- Calls nest to any depth, each level rolling back on its own.
+- **Cost.** The `SAVEPOINT` is sent in the round trip of the function's first statement and the
+  `RELEASE` in the round trip of the transaction's next one (`COMMIT` releases what is still held),
+  so a call that succeeds costs no round trip, and one that sends no statement sends nothing. A
+  call that fails after sending a statement costs one round trip, the `ROLLBACK TO SAVEPOINT`.
+  Neither is counted as a statement by budgets, like `BEGIN`.
+- **Subtransactions.** A savepoint under which a row is written takes a subtransaction ID until the
+  transaction ends. Postgres keeps 64 of them per transaction in shared memory; past that, while
+  the transaction runs, visibility checks in every session read `pg_subtrans`, which slows the whole
+  server. Run per-row work on the transaction's context directly, or as one bulk write
+  (`CreateMany`, `Copy`, a bulk `Update`), never as hundreds of nested `Write`s in one transaction.
+- A cancelled context fails the call and the transaction: the `ROLLBACK TO SAVEPOINT` cannot be
+  sent on it, and the outer transaction rolls back.
+
 ### Savepoints
 
 `keel.Savepoint` runs a function inside a savepoint of the transaction on the context. An error rolls
 back to the savepoint and is returned, leaving the transaction usable. Outside a transaction it runs
-the function in a new `Write`; inside a `Read` it returns `ErrReadOnly`.
+the function in a new `Write`; inside a `Read` it returns `ErrReadOnly`. Inside a `Write` it is the
+same as a nested `Write` ([Nested transactions](#nested-transactions)), with the same costs.
 
 ```go
 err := keel.Write(ctx, db, func(ctx context.Context) error {
